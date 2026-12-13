@@ -31,10 +31,12 @@ import json
 import os
 import platform
 import re
+import signal
 import socket
 import ssl
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -45,7 +47,7 @@ IS_WINDOWS = sys.platform == "win32"
 if not IS_WINDOWS:
     import pwd
 
-VERSION = "1.8.1"
+VERSION = "1.9.0"
 
 if IS_WINDOWS:
     CLK_TCK = 10000000  # Windows process times are 100 ns FILETIME ticks
@@ -194,6 +196,797 @@ def _gpu_aggregate(engines, dedicated, shared, adapters):
             "shared_used": shr.get(luid),
         })
     return out
+
+
+# -- Android / Termux ----------------------------------------------------------
+#
+# A phone reports like any other host, minus what Android won't let an
+# unprivileged app read, plus what only a phone has: where it is, how full its
+# battery is, how warm it is and how good its signal is.
+#
+# Android 8 (API 27) blocks parts of /proc that the Linux collector relies on:
+# /proc/stat (so there is no real overall CPU %), /proc/loadavg, /proc/uptime
+# and /proc/diskstats. What is readable differs by Android version, vendor and
+# SELinux policy, so nothing here is assumed: every source is probed once at
+# startup and only what actually read is reported. A reading we can't take is
+# left out, never sent as a zero - a zero is a measurement, and a wrong one is
+# worse than a gap.
+#
+# The phone-only readings come from Termux:API, which talks to the Termux:API
+# app over a socket. Any of its commands can hang or answer
+# {"API_ERROR": ...}, so each one runs with a timeout and its failure is "no
+# reading" rather than a crash. Android also allows only one location request
+# at a time, so GPS runs on a thread of its own (see _LocationLoop) and the
+# other readings on a second one, which keeps a slow or wedged Termux:API call
+# from holding up reporting.
+
+TERMUX_TIMEOUT = 10.0            # seconds for a Termux:API call
+TERMUX_LOCATION_TIMEOUT = 40.0   # a cold GPS fix legitimately takes tens of seconds
+GPS_INTERVAL = 5.0               # seconds between fix attempts (a warm fix takes 3-9 s)
+GPS_QUEUE = 4000                 # fixes held while waiting for the next report
+# Android 8 throttles a background app's location to one fix every 10 minutes
+# unless com.termux.api is in location_background_throttle_package_whitelist
+# (see install-termux.sh). Fixes this far apart mean the throttle is on.
+GPS_THROTTLE_GAP = 540.0
+# Termux:API commands, by what they are for.
+TERMUX_LOCATION = ("termux-location", "-p", "gps", "-r", "once")
+TERMUX_BATTERY = ("termux-battery-status",)
+TERMUX_CELLINFO = ("termux-telephony-cellinfo",)
+TERMUX_DEVICEINFO = ("termux-telephony-deviceinfo",)
+TERMUX_WIFI = ("termux-wifi-connectioninfo",)
+# Only one Termux:API location request may be in flight at a time.
+_LOCATION_CALL = threading.Lock()
+
+
+def _detect_android():
+    """True on Android (in Termux). SERVERSTATS_ANDROID=0/1 overrides, for tests."""
+    forced = os.environ.get("SERVERSTATS_ANDROID")
+    if forced in ("0", "1"):
+        return forced == "1"
+    if IS_WINDOWS or not sys.platform.startswith("linux"):
+        return False
+    # Set for every process on Android, Termux's included.
+    return bool(os.environ.get("ANDROID_ROOT") and os.environ.get("ANDROID_DATA"))
+
+
+def _readable(path):
+    """Whether this process can actually read `path` (Android denies plenty of /proc)."""
+    try:
+        with open(path, "rb") as f:
+            f.read(1)
+    except OSError:
+        return False
+    return True
+
+
+def _rid():
+    """A record's own ID. The server stores each reading once, keyed by this, so
+    a report sent twice - a reply lost on the way, a resend from the backlog -
+    never puts the same GPS fix on the map twice."""
+    return os.urandom(8).hex()
+
+
+def _termux(args, timeout=TERMUX_TIMEOUT):
+    """Run a Termux:API command; returns (parsed JSON, error text).
+
+    One of the two is always None. Nothing raises: a Termux:API call that
+    hangs, is denied, or answers {"API_ERROR": ...} is a missing reading.
+    The command gets its own process group so a timeout kills the helper
+    processes it started as well, not just the wrapper script.
+    """
+    try:
+        proc = subprocess.Popen(list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        return None, "%s: %s" % (args[0], e)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        return None, "%s timed out after %gs" % (args[0], timeout)
+    except Exception as e:
+        return None, "%s failed: %s" % (args[0], e)
+    text = (out or b"").decode("utf-8", "replace").strip()
+    if proc.returncode != 0 and not text:
+        why = (err or b"").decode("utf-8", "replace").strip().splitlines()
+        return None, "%s exited %s%s" % (args[0], proc.returncode, (": " + why[0][:120]) if why else "")
+    if not text:
+        return None, "%s returned nothing" % args[0]
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None, "%s returned something that isn't JSON" % args[0]
+    if isinstance(data, dict) and "API_ERROR" in data:
+        return None, "%s: %s" % (args[0], str(data["API_ERROR"])[:120])
+    return data, None
+
+
+def _have(cmd):
+    """Whether a Termux:API command is installed (the `termux-api` package)."""
+    for d in (os.environ.get("PATH") or "").split(os.pathsep):
+        if d and os.access(os.path.join(d, cmd), os.X_OK):
+            return True
+    return False
+
+
+def _opt_num(v, lo=None, hi=None):
+    """A finite number from Termux:API output, or None. Values outside [lo, hi]
+    are None too: several of these fields are "unknown" sentinels on old
+    radios (speed 0 with no fix, dBm as 2147483647, temperature as -1)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
+    except (TypeError, ValueError):
+        return None
+    if (lo is not None and v < lo) or (hi is not None and v > hi):
+        return None
+    return float(v)
+
+
+# -- what Android lets us read -------------------------------------------------
+
+def _cpu_online():
+    """(cores online, their ids) from /sys/devices/system/cpu/online, e.g. "0-3"."""
+    ids = []
+    try:
+        spec = _read("/sys/devices/system/cpu/online").strip()
+    except OSError:
+        return None, []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            if "-" in part:
+                lo, hi = (int(x) for x in part.split("-", 1))
+                ids += list(range(lo, hi + 1))
+            else:
+                ids.append(int(part))
+        except ValueError:
+            return None, []
+    return len(ids), ids
+
+
+# Thermal zones on a phone are a mixed bag: whole degrees, thousandths of a
+# degree, and things that aren't temperatures at all. The J3 (Android 8.1)
+# has 19 of them: tsens_tz_sensor0..9 (the SoC, whole degrees), case_therm,
+# xo_therm and pa_therm0 (whole degrees), battery=22700 and pm8937_tz=31614
+# (thousandths), ac=0 (a charger flag) and mpp2_div1=18092 (a raw ADC
+# reading on no documented scale). So each zone is classified by name, and
+# the ones that aren't temperatures are left out rather than guessed at.
+_ZONE_KINDS = (
+    ("cpu", (r"tsens", r"cpu", r"apc", r"cluster", r"krait", r"a\d+[_-]?cpu")),
+    ("gpu", (r"gpu", r"kgsl")),
+    ("battery", (r"batt",)),
+    ("board", (r"case[_-]?therm", r"xo[_-]?therm", r"pa[_-]?therm", r"quiet[_-]?therm", r"skin",
+               r"ambient", r"pm\d+", r"pmi\d+", r"msm[_-]?therm", r"emmc[_-]?therm", r"board")),
+    ("other", (r"modem", r"mdm", r"wlan", r"rfboard", r"camera", r"flash", r"lcd", r"backlight")),
+)
+# Zones that are not temperatures, whatever they read: charger and supply
+# flags, and raw ADC channels whose scale isn't documented anywhere.
+_ZONE_SKIP = (r"^ac$", r"^usb$", r"^dc$", r"^dcin$", r"^wireless$", r"^charger", r"[_-]?charger$",
+              r"^mpp", r"div\d", r"^adc", r"^vbat", r"^current", r"^voltage", r"^.*_uv$")
+
+
+def _zone_kind(name):
+    """What a thermal zone measures, or None when it isn't a temperature."""
+    n = name.strip().lower()
+    if not n or any(re.search(p, n) for p in _ZONE_SKIP):
+        return None
+    for kind, patterns in _ZONE_KINDS:
+        if any(re.search(p, n) for p in patterns):
+            return kind
+    return None  # an unknown zone could be measuring anything; don't guess
+
+
+def _zone_temp(raw):
+    """A thermal zone's value as degrees C, or None if it isn't a believable one.
+
+    Units are per zone and undocumented: on the J3 the SoC sensors report whole
+    degrees (34) while the battery and PMIC report thousandths (22700). Over
+    1000 means thousandths; a phone sensor never really reads 1000 C.
+    """
+    try:
+        value = float(int(raw))
+    except (TypeError, ValueError):
+        return None
+    if abs(value) > 1000:
+        value = value / 1000.0
+    if value == 0:
+        return None  # how a zone with nothing attached reads, as in hwmon
+    return round(value, 1) if -30.0 < value < 150.0 else None
+
+
+def _android_thermal_temps(root="/sys/class/thermal"):
+    """Readable thermal zones, named by their own `type` file, units converted.
+
+    Zones whose name says they aren't temperatures, and zones whose value isn't
+    a believable one, are left out: a charger flag of 0 charted as 0 C, or a raw
+    ADC count as 18 C, is worse than no reading.
+    """
+    sensors = []
+    try:
+        dirs = sorted(os.listdir(root), key=lambda d: (len(d), d))
+    except OSError:
+        return sensors
+    for d in dirs:
+        if not d.startswith("thermal_zone"):
+            continue
+        try:
+            raw = _read(os.path.join(root, d, "temp")).strip()
+        except OSError:
+            continue
+        try:
+            name = _read(os.path.join(root, d, "type")).strip()
+        except OSError:
+            name = d
+        kind = _zone_kind(name)
+        temp = _zone_temp(raw)
+        if kind is None or temp is None:
+            continue
+        sensors.append({"name": name, "chip": "thermal", "kind": kind, "temp": temp,
+                        "high": None, "crit": None})
+    return sensors
+
+
+def _android_disks():
+    """Space on the filesystems a Termux process can measure: its own home and,
+    where it's readable, shared storage. Mounts that turn out to be the same
+    filesystem are reported once."""
+    prefix = os.environ.get("PREFIX") or "/data/data/com.termux/files/usr"
+    home = os.environ.get("HOME") or os.path.join(os.path.dirname(prefix), "home")
+    candidates = [(home, "Termux home"), ("/sdcard", "Shared storage"),
+                  ("/storage/emulated/0", "Shared storage"), ("/data", "Data")]
+    disks, seen = [], set()
+    for mount, label in candidates:
+        try:
+            dev = os.stat(mount).st_dev
+            st = os.statvfs(mount)
+        except OSError:
+            continue
+        total = st.f_blocks * st.f_frsize
+        if not total or dev in seen:
+            continue
+        seen.add(dev)
+        free = st.f_bavail * st.f_frsize
+        used = total - st.f_bfree * st.f_frsize
+        disks.append({"mount": mount, "device": label, "fs": "",
+                      "total": total, "used": used, "free": free,
+                      "percent": round(100.0 * used / (used + free), 1) if used + free else 0.0})
+    return disks
+
+
+# -- the phone's own readings --------------------------------------------------
+
+def _battery_reading():
+    """Battery percentage, charge state, health, temperature and current."""
+    data, err = _termux(TERMUX_BATTERY)
+    if not isinstance(data, dict):
+        return None, err or "termux-battery-status gave no battery status"
+    pct = _opt_num(data.get("percentage"), 0, 100)
+    if pct is None:
+        return None, "termux-battery-status reported no percentage"
+    status = str(data.get("status") or "")[:32]
+    return {
+        "id": _rid(),
+        "t": time.time(),
+        "percent": pct,
+        "status": status,
+        "plugged": str(data.get("plugged") or "")[:32],
+        "health": str(data.get("health") or "")[:32],
+        # Celsius already; -1 and the like are how some devices say "no sensor".
+        "temp": _opt_num(data.get("temperature"), -30, 150),
+        # Microamps, negative while discharging. Some devices report nonsense here.
+        "current": _opt_num(data.get("current"), -1e7, 1e7),
+    }, None
+
+
+# How the serving cell's signal is reported differs by radio generation: LTE
+# gives RSRP/RSRQ and a signal-to-noise ratio, older ones only a dBm and a
+# 0-4 level. Whatever is there is sent; what isn't is left out.
+_CELL_SIGNAL = (("dbm", ("dbm",), -200.0, 50.0), ("level", ("level",), 0.0, 4.0),
+                ("rsrp", ("rsrp",), -200.0, 0.0), ("rsrq", ("rsrq",), -50.0, 10.0))
+
+
+def _cell_signal(cell):
+    """The signal numbers a cell record actually carries."""
+    out = {}
+    for key, names, lo, hi in _CELL_SIGNAL:
+        for name in names:
+            v = _opt_num(cell.get(name), lo, hi)
+            if v is not None:
+                out[key] = v
+                break
+    for name in ("rssnr", "sinr", "ss_sinr"):
+        v = _opt_num(cell.get(name), -400.0, 600.0)
+        if v is None:
+            continue
+        # Some radios report the signal-to-noise ratio in tenths of a dB.
+        if abs(v) > 60:
+            v = round(v / 10.0, 1)
+        if -40.0 <= v <= 60.0:
+            out["sinr"] = v
+            break
+    return out
+
+
+def _cellular_reading():
+    """The serving cell and its signal, plus what the device calls the network."""
+    cells, cell_err = _termux(TERMUX_CELLINFO)
+    info, info_err = _termux(TERMUX_DEVICEINFO)
+    if not isinstance(cells, list):
+        cells = []
+    if not isinstance(info, dict):
+        info = {}
+    serving = next((c for c in cells if isinstance(c, dict) and c.get("registered") is True),
+                   next((c for c in cells if isinstance(c, dict)), None))
+    out = {
+        "id": _rid(),
+        "t": time.time(),
+        "type": str((serving or {}).get("type") or "")[:24],
+        "operator": str(info.get("network_operator_name") or "")[:64],
+        "network": str(info.get("network_type") or "")[:32],
+        "roaming": info.get("network_roaming") is True,
+        "cells": [{"type": str(c.get("type") or "")[:16], "dbm": _opt_num(c.get("dbm"), -200, 50),
+                   "level": _opt_num(c.get("level"), 0, 4), "registered": c.get("registered") is True}
+                  for c in cells[:16] if isinstance(c, dict)],
+    }
+    out.update(_cell_signal(serving or {}))
+    if not out["type"] and not out["operator"] and "dbm" not in out and "rsrp" not in out:
+        return None, cell_err or info_err or "no cellular information"
+    return out, None
+
+
+def _wifi_reading():
+    """Wi-Fi connection info, when the phone is on Wi-Fi (cheap, so always asked)."""
+    data, err = _termux(TERMUX_WIFI)
+    if not isinstance(data, dict):
+        return None, err
+    ssid = str(data.get("ssid") or "").strip('"')
+    if not ssid or ssid == "<unknown ssid>":
+        return None, None  # not connected: not an error
+    return {
+        "ssid": ssid[:64],
+        "bssid": str(data.get("bssid") or "")[:32],
+        "rssi": _opt_num(data.get("rssi"), -200, 50),
+        "frequency": _opt_num(data.get("frequency"), 0, 1e5),
+        "link_speed": _opt_num(data.get("link_speed_mbps"), 0, 1e6),
+        "ip": str(data.get("ip") or "")[:64],
+    }, None
+
+
+def _parse_fix(data, taken_at):
+    """One GPS fix from termux-location's JSON.
+
+    The fix's own time comes from `elapsedMs`, how long ago the receiver got
+    it; a fix can be seconds older than the call that returned it.
+    """
+    if not isinstance(data, dict):
+        return None
+    lat = _opt_num(data.get("latitude"), -90, 90)
+    lon = _opt_num(data.get("longitude"), -180, 180)
+    if lat is None or lon is None:
+        return None
+    age = _opt_num(data.get("elapsedMs"), 0, 7 * 86400 * 1000)
+    return {
+        "id": _rid(),
+        "t": taken_at,
+        "fix_time": round(taken_at - (age or 0.0) / 1000.0, 3),
+        "lat": lat,
+        "lon": lon,
+        "alt": _opt_num(data.get("altitude"), -1000, 30000),
+        "accuracy": _opt_num(data.get("accuracy"), 0, 1e6),
+        "vacc": _opt_num(data.get("vertical_accuracy"), 0, 1e6),
+        "bearing": _opt_num(data.get("bearing"), 0, 360),
+        "speed": _opt_num(data.get("speed"), 0, 10000),
+        "provider": str(data.get("provider") or "gps")[:32],
+    }
+
+
+def _one_fix():
+    """Take a single GPS fix, with a timeout. Returns (fix, error)."""
+    with _LOCATION_CALL:  # Android allows one location request at a time
+        data, err = _termux(TERMUX_LOCATION, TERMUX_LOCATION_TIMEOUT)
+    if err:
+        return None, err
+    fix = _parse_fix(data, time.time())
+    return (fix, None) if fix else (None, "termux-location returned no position")
+
+
+class _LocationLoop(object):
+    """GPS on a thread of its own, asking for one fix at a time.
+
+    `termux-location -p gps -r updates` is not used on purpose: on Android 8
+    it writes a JSON array that never closes and yields about one fix per
+    30-second session, and it has no interval option. A loop of `-r once`
+    calls gives a fix every 3-9 s once the receiver is warm.
+
+    Fixes queue up until the reporting loop collects them, so the track keeps
+    its own 5-second cadence whatever the reporting interval is, and an outage
+    doesn't stop it: the fixes ride out in the buffered reports.
+    """
+
+    def __init__(self, interval=GPS_INTERVAL, queue=GPS_QUEUE):
+        self.interval = max(float(interval), 1.0)
+        self.fixes = collections.deque(maxlen=max(int(queue), 10))
+        self.lock = threading.Lock()
+        self.dropped = 0          # fixes lost because nothing collected them
+        self.error = None         # why the last attempt found nothing
+        self.throttled = False    # fixes arriving ~10 minutes apart (see GPS_THROTTLE_GAP)
+        self.taken = 0
+        self.failed = 0
+        self._last_fix_at = None
+        self._slow_gaps = 0
+        self._said_throttled = False
+        self._said_failing = False
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="serverstats-gps")
+            self._thread.daemon = True
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def _run(self):
+        while not self._stop.is_set():
+            started = time.monotonic()
+            fix, err = _one_fix()
+            with self.lock:
+                if fix is not None:
+                    if len(self.fixes) == self.fixes.maxlen:
+                        self.dropped += 1
+                    self.fixes.append(fix)
+                    self.taken += 1
+                    self.error = None
+                    self._note_gap(fix["fix_time"])
+                else:
+                    self.failed += 1
+                    self.error = err
+            if fix is None:
+                self._maybe_warn_failing(err)
+            elif self._said_failing:
+                self._said_failing = False
+                print("GPS fixes are coming through again", flush=True)
+            self._stop.wait(max(self.interval - (time.monotonic() - started), 0.2))
+
+    def _note_gap(self, at):
+        """Spot Android's background location throttle: one fix every 10 minutes."""
+        gap = None if self._last_fix_at is None else at - self._last_fix_at
+        self._last_fix_at = at
+        if gap is None:
+            return
+        if gap >= GPS_THROTTLE_GAP:
+            self._slow_gaps += 1
+        else:
+            self._slow_gaps = 0
+            self.throttled = False
+            self._said_throttled = False
+        if self._slow_gaps >= 2:
+            self.throttled = True
+            if not self._said_throttled:
+                self._said_throttled = True
+                print("GPS fixes are %d minutes apart: Android is throttling background location. "
+                      "Put com.termux.api in location_background_throttle_package_whitelist "
+                      "(see install-termux.sh) and restart the agent." % round(gap / 60.0),
+                      file=sys.stderr, flush=True)
+
+    def _maybe_warn_failing(self, err):
+        """Say once that GPS stopped working, not once per attempt."""
+        if self._said_failing or self.failed < 5:
+            return
+        self._said_failing = True
+        print("no GPS fix in the last %d attempts: %s" % (self.failed, err or "no position"),
+              file=sys.stderr, flush=True)
+
+    def collect(self):
+        """Take the fixes gathered since the last report (and empty the queue)."""
+        with self.lock:
+            fixes = list(self.fixes)
+            self.fixes.clear()
+            out = {"fixes": fixes, "error": self.error, "throttled": self.throttled,
+                   "dropped": self.dropped}
+            self.dropped = 0
+        return out
+
+
+class _Android(object):
+    """What this phone can report, probed once, plus the two sampling threads.
+
+    `missing` is what Android wouldn't let us read, and goes to the server so
+    the dashboard can say "this host has no overall CPU %" instead of drawing a
+    zero.
+    """
+
+    def __init__(self):
+        self.ok = {}
+        self.missing = []
+        self.notes = []
+        self.api = None
+        self.device = ""
+        self.cores = []        # (id, current-frequency path, maximum frequency)
+        self.first_freq = {}   # the first frequency seen per core, to tell whether the clock moves
+        self.moving = False
+        self.boot_wall = None  # when the phone booted, on the wall clock
+        self.location = None
+        self._info = {"battery": None, "cellular": None, "wifi": None, "error": None}
+        self._info_lock = threading.Lock()
+        self._info_thread = None
+        self._info_stop = threading.Event()
+        self._info_every = 15.0
+        self._probed = False
+
+    # -- probing ---------------------------------------------------------------
+
+    def probe(self):
+        """Find out what's readable. Safe to call again; only the first does work."""
+        if self._probed:
+            return self
+        self._probed = True
+        self.ok["cpu_stat"] = self._probe_cpu_stat()
+        self.ok["loadavg"] = self._probe_loadavg()
+        self.ok["meminfo"] = _readable("/proc/meminfo")
+        self.ok["netdev"] = _readable("/proc/net/dev")
+        self.ok["diskstats"] = _readable("/proc/diskstats")
+        self.ok["uptime"] = self._probe_uptime()
+        self.cores = self._probe_cpufreq()
+        self.ok["cpu_clock"] = bool(self.cores)
+        self.ok["thermal"] = bool(_android_thermal_temps())
+        self.ok["termux_api"] = _have("termux-battery-status")
+        # SERVERSTATS_GPS=0 (the installer's --no-gps) means don't ask for a
+        # position at all, however capable the phone is.
+        self.ok["location"] = (_have("termux-location") and self.ok["termux_api"]
+                               and os.environ.get("SERVERSTATS_GPS") != "0")
+        self.api, self.device = self._probe_device()
+        for key, what in (("cpu_stat", "cpu"), ("loadavg", "load"), ("uptime", "uptime"),
+                          ("diskstats", "disk_io"), ("meminfo", "memory"), ("netdev", "net"),
+                          ("cpu_clock", "cpu_clock"), ("thermal", "thermal"),
+                          ("termux_api", "termux_api"), ("location", "location")):
+            if not self.ok.get(key):
+                self.missing.append(what)
+        if not self.ok["cpu_stat"]:
+            self.notes.append("Android blocks /proc/stat here, so there is no overall CPU %; "
+                              "the per-core clock and the visible processes' CPU are what's left.")
+        if not self.ok["termux_api"]:
+            self.notes.append("Termux:API isn't installed, so there is no GPS, battery or signal. "
+                              "Install the Termux:API app and the termux-api package.")
+        return self
+
+    def _probe_cpu_stat(self):
+        try:
+            text = _read("/proc/stat")
+        except OSError:
+            return False
+        return any(line.startswith("cpu") and line[3:4].isdigit() for line in text.splitlines())
+
+    def _probe_loadavg(self):
+        try:
+            os.getloadavg()
+        except (OSError, AttributeError):
+            return False
+        return True
+
+    def _probe_uptime(self):
+        """Uptime without /proc/uptime: CLOCK_BOOTTIME, else our own start time.
+
+        /proc/self/stat is always readable (it's us), and field 22 is when this
+        process started, in ticks since boot. Read at startup that gives the
+        moment the phone booted, which is all uptime needs afterwards.
+        """
+        if hasattr(time, "CLOCK_BOOTTIME"):
+            try:
+                time.clock_gettime(time.CLOCK_BOOTTIME)
+                return True
+            except (OSError, AttributeError):
+                pass
+        try:
+            fields = _read("/proc/self/stat").rpartition(")")[2].split()
+            since_boot = int(fields[19]) / float(CLK_TCK)
+        except (OSError, ValueError, IndexError, ZeroDivisionError):
+            return False
+        if not 0 <= since_boot < 50 * 365 * 86400:
+            return False
+        self.boot_wall = time.time() - since_boot
+        return True
+
+    def _probe_cpufreq(self):
+        """Per-core (id, current-frequency file, maximum frequency), for the clock proxy."""
+        cores = []
+        base = "/sys/devices/system/cpu"
+        try:
+            names = sorted(d for d in os.listdir(base) if re.match(r"^cpu\d+$", d))
+        except OSError:
+            return cores
+        for name in names:
+            cur = os.path.join(base, name, "cpufreq", "scaling_cur_freq")
+            if not _readable(cur):
+                continue
+            top = None
+            for f in ("cpuinfo_max_freq", "scaling_max_freq"):
+                try:
+                    top = int(_read(os.path.join(base, name, "cpufreq", f)).strip())
+                    break
+                except (OSError, ValueError):
+                    continue
+            if not top or top <= 0:
+                continue
+            cores.append((int(name[3:]), cur, top))
+        return cores
+
+    def _probe_device(self):
+        """Android version and model, from getprop when it's there."""
+        api, model = None, ""
+        try:
+            out = subprocess.run(["getprop"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=10).stdout.decode("utf-8", "replace")
+        except Exception:
+            return api, model
+        for key, value in re.findall(r"^\[([^\]]+)\]: \[([^\]]*)\]$", out, re.M):
+            if key == "ro.build.version.sdk":
+                try:
+                    api = int(value)
+                except ValueError:
+                    pass
+            elif key == "ro.product.model" and not model:
+                model = value[:64]
+        return api, model
+
+    # -- what to report --------------------------------------------------------
+
+    def uptime(self):
+        if hasattr(time, "CLOCK_BOOTTIME"):
+            try:
+                return time.clock_gettime(time.CLOCK_BOOTTIME)
+            except (OSError, AttributeError):
+                pass
+        if self.boot_wall is not None:
+            return max(time.time() - self.boot_wall, 0.0)
+        return None
+
+    def boot_time(self):
+        """When the phone booted, for working out when a process started."""
+        if self.boot_wall is not None:
+            return self.boot_wall
+        up = self.uptime()
+        return time.time() - up if up is not None else 0.0
+
+    def cpu_clock(self):
+        """Each core's current frequency as a share of its maximum.
+
+        This is a load proxy, not utilisation: the governor decides it, and on
+        some phones it sits at the maximum whatever the phone is doing. So the
+        reading carries `moving`, which only turns true once a core's clock has
+        actually changed since the agent started - the dashboard hides a clock
+        that never moves rather than show a meaningless constant 100%.
+        """
+        out = []
+        for cid, path, top in self.cores:
+            try:
+                cur = int(_read(path).strip())
+            except (OSError, ValueError):
+                continue
+            if cur <= 0:
+                continue  # an offline core reports 0 on some phones
+            if self.first_freq.setdefault(cid, cur) != cur:
+                self.moving = True
+            out.append({"id": cid, "cur": cur, "max": top})
+        if not out:
+            return None
+        return {"cores": out, "moving": self.moving}
+
+    def temps(self):
+        """Battery temperature from Termux:API, plus the readable thermal zones."""
+        sensors = _android_thermal_temps()
+        battery = self.battery()
+        if battery and battery.get("temp") is not None:
+            # Preferred over the battery thermal zone, which is the same sensor
+            # read through a less reliable path.
+            sensors = [s for s in sensors if s["kind"] != "battery"]
+            sensors.insert(0, {"name": "Battery", "chip": "battery", "kind": "battery",
+                               "temp": battery["temp"], "high": None, "crit": None})
+        return sensors[:64]
+
+    # -- the slow readings, on their own thread --------------------------------
+
+    def start(self, interval, gps_interval=GPS_INTERVAL):
+        """Start the GPS and phone-info threads (agent mode)."""
+        self.probe()
+        self._info_every = max(float(interval), 5.0)
+        if not self.ok.get("termux_api"):
+            return
+        if self.ok.get("location") and self.location is None:
+            self.location = _LocationLoop(gps_interval)
+            self.location.start()
+        if self._info_thread is None:
+            self._info_thread = threading.Thread(target=self._info_run, name="serverstats-phone")
+            self._info_thread.daemon = True
+            self._info_thread.start()
+
+    def stop(self):
+        self._info_stop.set()
+        if self.location is not None:
+            self.location.stop()
+
+    def _info_run(self):
+        """Battery, cellular and Wi-Fi, sampled off the reporting loop.
+
+        Each call can take seconds, and three of them in a row could outlast a
+        15-second reporting interval, so they happen here and the reporting
+        loop reads whatever the latest values are.
+        """
+        while not self._info_stop.is_set():
+            started = time.monotonic()
+            self.sample_info()
+            self._info_stop.wait(max(self._info_every - (time.monotonic() - started), 1.0))
+
+    def sample_info(self):
+        """Take one round of battery, cellular and Wi-Fi readings."""
+        battery, berr = _battery_reading()
+        cellular, cerr = _cellular_reading()
+        wifi, _ = _wifi_reading()
+        with self._info_lock:
+            if battery is not None:
+                self._info["battery"] = battery
+            if cellular is not None:
+                self._info["cellular"] = cellular
+            self._info["wifi"] = wifi
+            self._info["error"] = berr or cerr
+
+    def info_running(self):
+        """Whether the sampling thread is running (agent mode), rather than --once."""
+        return self._info_thread is not None
+
+    def latest(self, key):
+        """The most recent reading of `key`, or None.
+
+        Readings are not consumed: if the sampling thread is slower than the
+        reporting loop the same record goes out twice, and the server, which
+        keys them by their record ID, stores it once.
+        """
+        with self._info_lock:
+            return self._info.get(key)
+
+    def battery(self):
+        return self.latest("battery")
+
+    def report(self):
+        """The phone-only sections of one report."""
+        out = {}
+        for key in ("battery", "cellular", "wifi"):
+            value = self.latest(key)
+            if value:
+                out[key] = value
+        if self.location is not None:
+            out["location"] = self.location.collect()
+        clock = self.cpu_clock()
+        if clock is not None:
+            out["cpu_clock"] = clock
+        out["android"] = {"api": self.api, "device": self.device,
+                          "missing": list(self.missing), "notes": list(self.notes)}
+        return out
+
+    def startup_line(self):
+        """One line saying what this phone will and won't report."""
+        have = [k for k in ("location", "termux_api", "cpu_clock", "thermal") if self.ok.get(k)]
+        return "Android %s%s: reporting %s; not available: %s" % (
+            self.api or "?", " (%s)" % self.device if self.device else "",
+            ", ".join(have) or "host stats only", ", ".join(self.missing) or "nothing")
+
+
+_ANDROID = _Android()
+IS_ANDROID = _detect_android()
 
 
 # -- Temperatures ---------------------------------------------------------------------
@@ -349,7 +1142,14 @@ def _gpu_attach_temps(adapters, temps):
 def _temps():
     """The host's temperature sensors; never raises, empty when it has none (VMs, containers)."""
     try:
-        sensors = _win_temps() if IS_WINDOWS else (_hwmon_temps() or _thermal_zone_temps())
+        if IS_WINDOWS:
+            sensors = _win_temps()
+        elif IS_ANDROID:
+            # A phone has no hwmon; its zones have mixed units and some aren't
+            # temperatures at all, so they go through their own reader.
+            sensors = _ANDROID.temps()
+        else:
+            sensors = _hwmon_temps() or _thermal_zone_temps()
     except Exception:
         return []
     return sensors[:64]
@@ -868,6 +1668,10 @@ def _cpu_times():
     """
     if IS_WINDOWS:
         return _win_cpu_times()
+    if IS_ANDROID and not _ANDROID.probe().ok.get("cpu_stat"):
+        # Android 8 denies /proc/stat: no busy/idle counters at all, and no
+        # btime either, so the boot time comes from the agent's own start time.
+        return {}, _ANDROID.boot_time()
     cpus = {}
     btime = 0
     for line in _read("/proc/stat").splitlines():
@@ -1067,6 +1871,10 @@ def _oom_kills():
 def _disks():
     if IS_WINDOWS:
         return _win_disks()
+    if IS_ANDROID:
+        # /proc/mounts lists dozens of Android mounts, and statvfs on several of
+        # them fails or blocks; only the ones a Termux process can measure.
+        return _android_disks()
     disks, seen = [], set()
     try:
         mounts = _read("/proc/mounts").splitlines()
@@ -1102,12 +1910,27 @@ def _disks():
 
 
 def _uptime():
-    return _win_uptime() if IS_WINDOWS else float(_read("/proc/uptime").split()[0])
+    if IS_WINDOWS:
+        return _win_uptime()
+    if IS_ANDROID:
+        # /proc/uptime is denied on Android 8; CLOCK_BOOTTIME, or the agent's
+        # own start time against the boot clock, stands in (None if neither works).
+        return _ANDROID.probe().uptime()
+    return float(_read("/proc/uptime").split()[0])
 
 
 def _loadavg():
-    """Load averages, or none on Windows, which has no such thing."""
-    return () if IS_WINDOWS else os.getloadavg()
+    """Load averages: () on Windows, which has no such thing, and None on a
+    phone that won't let us read /proc/loadavg - there the dashboard leaves the
+    load average out rather than drawing a flat zero."""
+    if IS_WINDOWS:
+        return ()
+    if IS_ANDROID and not _ANDROID.probe().ok.get("loadavg"):
+        return None
+    try:
+        return os.getloadavg()
+    except OSError:
+        return None if IS_ANDROID else ()
 
 
 def _kernel():
@@ -1639,24 +2462,37 @@ def collect(sample_seconds=1.0, max_procs=500, prev=None):
     gpu = _GPU.report()
     if gpu and gpu.get("adapters"):
         _gpu_attach_temps(gpu["adapters"], [(t["name"], t["temp"]) for t in temps if t["chip"] == "nvidia"])
-    return {
+    # Android blocks /proc/stat, so there is no overall CPU % to report: it goes
+    # out as null, not 0, so the dashboard leaves it out instead of showing an
+    # idle phone. What's left is the per-core clock (a load proxy) and the CPU of
+    # the processes the agent can see, which on a phone is only Termux's own.
+    have_cpu = not IS_ANDROID or _ANDROID.probe().ok.get("cpu_stat")
+    cpu = {"count": ncpu, "percent": _cpu_percent(cpu0, cpu1) if have_cpu else None}
+    if IS_ANDROID:
+        online, _ids = _cpu_online()
+        cpu["online"] = online
+        cpu["visible_percent"] = round(min(sum(p["cpu"] for p in processes), 100.0 * ncpu), 1)
+    if IS_ANDROID and not _ANDROID.probe().ok.get("diskstats"):
+        # Android 8 denies /proc/diskstats: disk I/O is unknown here, which is
+        # not the same as idle, so it goes out as null rather than 0.
+        disk_io = {"read_rate": None, "write_rate": None, "util": None, "devices": []}
+    else:
+        disk_io = _disk_io(io0, io1, elapsed)
+    out = {
         "agent_version": VERSION,
         "collected_at": time.time(),
         "hostname": socket.gethostname(),
-        "platform": "windows" if IS_WINDOWS else "linux",
+        "platform": "android" if IS_ANDROID else ("windows" if IS_WINDOWS else "linux"),
         "os": _os_name(),
         "kernel": _kernel(),
         "arch": platform.machine(),
         "uptime": _uptime(),
-        "cpu": {
-            "count": ncpu,
-            "percent": _cpu_percent(cpu0, cpu1),
-        },
-        "load": [round(x, 2) for x in load],
+        "cpu": cpu,
+        "load": None if load is None else [round(x, 2) for x in load],
         "memory": mem,
         "oom_kills": _oom_kills(),
         "disks": _disks(),
-        "disk_io": _disk_io(io0, io1, elapsed),
+        "disk_io": disk_io,
         "docker": _docker_delta(docker0, docker1, elapsed, mem["total"]),
         "docker_ctl": _DOCKER.status(),
         "gpu": gpu,
@@ -1674,7 +2510,30 @@ def collect(sample_seconds=1.0, max_procs=500, prev=None):
             "threads": threads,
         },
         "processes": processes,
-    }, cur
+    }
+    return _android_sections(out), cur
+
+
+def _android_sections(sample):
+    """Add the phone-only sections to a report (GPS, battery, cellular, Wi-Fi,
+    the CPU clock, and what Android wouldn't let us read).
+
+    In agent mode the sampling threads have these ready. Without them (--once,
+    or the first report before they have answered) the readings are taken
+    inline instead, so a single sample still shows what the phone reports -
+    even though that makes --once take as long as a cold GPS fix.
+    """
+    if not IS_ANDROID:
+        return sample
+    live = _ANDROID.probe().info_running()
+    if not live:
+        _ANDROID.sample_info()
+    sample.update(_ANDROID.report())
+    if not live and _ANDROID.ok.get("location"):
+        fix, err = _one_fix()
+        sample["location"] = {"fixes": [fix] if fix else [], "error": err,
+                              "throttled": False, "dropped": 0}
+    return sample
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -2500,6 +3359,10 @@ def _state_dir():
 def updates_enabled():
     if IS_WINDOWS:  # os.exec* doesn't replace a process there; rerun install.ps1 to update
         return False
+    if IS_ANDROID:
+        # Off on phones, as on Windows: updating means rerunning install-termux.sh,
+        # so the server can never hand code to a phone.
+        return False
     d = _state_dir()
     return os.environ.get("SERVERSTATS_UPDATES", "1") != "0" and bool(d) and os.access(d, os.W_OK)
 
@@ -2601,16 +3464,34 @@ def _apply_update(opener, url, update, argv):
 
 BUFFER_MAX_HOURS = 48
 BUFFER_MAX_ITEMS = 20000
+# On a phone the 48 hours is the limit that should bite, not a count: a drone
+# relay buffers GPS fixes every 5 seconds alongside the usual reports, and a
+# count cap would quietly cut the track short. This is set high enough that
+# hours x 3600 / interval is always the smaller of the two.
+ANDROID_BUFFER_MAX_ITEMS = 100000
 BACKFILL_CHUNK = 500
+# The phone-only sections of a report, kept in buffered reports too.
+PHONE_SECTIONS = ("location", "battery", "cellular", "wifi", "cpu_clock", "android")
 
 
 def _slim(sample):
-    """What the history charts need from a report, and nothing else."""
+    """What the server can still store from a report, and nothing else.
+
+    Normally that's what the history charts use. A phone's report keeps its
+    phone sections as well: the GPS track is the whole reason a relay buffers,
+    and a fix dropped here is a stretch of the route gone for good. The
+    temperature list stays trimmed to the sensors the server keeps - the
+    hottest CPU one, which the temperature chart draws, and the battery, which
+    has its own chart - rather than all 19 of a phone's thermal zones, which
+    the server would throw away anyway.
+    """
     dio, tasks = sample.get("disk_io") or {}, sample.get("tasks") or {}
     temps = [t for t in sample.get("temps") or []
              if isinstance(t, dict) and isinstance(t.get("temp"), (int, float))]
-    pool = [t for t in temps if t.get("kind") == "cpu"] or temps  # the sensor the charts use
-    return {
+    pool = [t for t in temps if t.get("kind") == "cpu"] or [t for t in temps if t.get("kind") != "battery"]
+    keep = [max(pool, key=lambda t: t["temp"])] if pool else []
+    keep += [t for t in temps if t.get("kind") == "battery"][:1]
+    out = {
         "collected_at": sample.get("collected_at"),
         "interval": sample.get("interval"),
         "cpu": sample.get("cpu"),
@@ -2621,20 +3502,39 @@ def _slim(sample):
         "tasks": {k: tasks.get(k) for k in ("total", "threads")},
         "disks": [{k: d.get(k) for k in ("mount", "device", "fs", "total", "used", "free", "percent")}
                   for d in sample.get("disks") or [] if isinstance(d, dict)],
-        "temps": [max(pool, key=lambda t: t["temp"])] if pool else [],
+        "temps": keep,
     }
+    if sample.get("platform") == "android":
+        out["platform"] = "android"
+        for key in PHONE_SECTIONS:
+            if sample.get(key) is not None:
+                out[key] = sample[key]
+    return out
 
 
 class _Backlog(object):
-    """A bounded queue of slim reports (oldest dropped when full), mirrored to a
-    JSON-lines file readable only by this user so a restart doesn't lose it.
-    Without a usable file it simply lives in memory."""
+    """A queue of slim reports, mirrored to a JSON-lines file readable only by
+    this user so a restart or a reboot doesn't lose it. Without a usable file it
+    simply lives in memory.
 
-    def __init__(self, limit, path=None):
+    Two limits, oldest dropped first: `max_age` seconds (the one that's meant to
+    bite) and `limit` items (a backstop against an absurd interval).
+
+    Nothing here is ever rewritten in place. A new report is one appended line,
+    flushed to the phone's flash before the call returns, so a process that is
+    killed - or a phone whose battery dies - loses at most the line it was
+    writing, and a half-written last line is skipped when the file is read back.
+    Trimming goes through a temporary file and a rename, so a crash mid-trim
+    leaves either the old file or the new one, never a mangled one.
+    """
+
+    def __init__(self, limit, path=None, max_age=None):
         self.limit = max(int(limit), 1)
+        self.max_age = max_age
         self.path = path
         self.items = collections.deque()
-        self._lines = 0  # lines in the file, which may run a little ahead of the queue
+        self.dropped = 0  # reports that aged out or overflowed, never sent
+        self._lines = 0   # lines in the file, which may run a little ahead of the queue
         if path:
             self._load()
 
@@ -2647,19 +3547,40 @@ class _Backlog(object):
                 lines = f.read().splitlines()
         except OSError:
             lines = []
+        kept = 0
         for line in lines:
             try:
                 item = json.loads(line)
             except ValueError:
-                continue
+                continue  # junk, or the half-written line a kill left behind
             if isinstance(item, dict):
                 self.items.append(item)
-        while len(self.items) > self.limit:
-            self.items.popleft()
-        if len(self.items) != len(lines):  # junk or surplus lines: clean the file
+                kept += 1
+        self._trim()
+        if kept != len(lines) or len(self.items) != kept:  # junk, surplus or aged-out lines
             self._rewrite()
         else:
             self._lines = len(lines)
+
+    def _trim(self, now=None):
+        """Drop the oldest reports that are past either limit. Returns how many."""
+        gone = 0
+        if self.max_age:
+            now = time.time() if now is None else now
+            oldest = now - self.max_age
+            while self.items:
+                at = self.items[0].get("collected_at")
+                # A report with no time of its own can't be aged out; the count
+                # limit is what bounds it.
+                if not isinstance(at, (int, float)) or isinstance(at, bool) or at >= oldest:
+                    break
+                self.items.popleft()
+                gone += 1
+        while len(self.items) > self.limit:
+            self.items.popleft()
+            gone += 1
+        self.dropped += gone
+        return gone
 
     def _rewrite(self):
         if not self.path:
@@ -2675,7 +3596,9 @@ class _Backlog(object):
             with os.fdopen(fd, "w") as f:
                 for item in self.items:
                     f.write(json.dumps(item, separators=(",", ":")) + "\n")
-            os.replace(tmp, self.path)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)  # either the old file or the new one, never half of one
             self._lines = len(self.items)
         except OSError as e:
             print("cannot save buffered reports to %s: %s (keeping them in memory)" % (self.path, e),
@@ -2684,17 +3607,20 @@ class _Backlog(object):
 
     def add(self, item):
         self.items.append(item)
-        while len(self.items) > self.limit:
-            self.items.popleft()
+        aged = self._trim()
         if not self.path:
             return
-        if self._lines >= self.limit + max(self.limit // 4, 10):
-            self._rewrite()  # the file has grown well past the queue: trim it
+        if aged or self._lines >= self.limit + max(self.limit // 4, 10):
+            self._rewrite()  # the file has outgrown the queue, or reports aged out
             return
         try:
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             with os.fdopen(fd, "a") as f:
                 f.write(json.dumps(item, separators=(",", ":")) + "\n")
+                # On disk before this returns: a phone can lose power at any
+                # moment, and an unflushed report is a report that never existed.
+                f.flush()
+                os.fsync(f.fileno())
             self._lines += 1
         except OSError as e:
             print("cannot save buffered reports to %s: %s (keeping them in memory)" % (self.path, e),
@@ -2715,13 +3641,20 @@ class _Backlog(object):
 
 
 def _make_backlog(hours, interval):
-    """The backlog for `hours` of reports (capped; 0 turns buffering off -> None)."""
+    """The backlog for `hours` of reports (0 turns buffering off -> None).
+
+    The count cap is a backstop; `hours` is the limit that's meant to decide
+    what's kept, so on a phone - where a report carries a few GPS fixes as
+    well - the cap is set high enough that the hours always come first.
+    """
     hours = min(max(hours, 0.0), BUFFER_MAX_HOURS)
     if hours <= 0:
         return None
-    limit = max(int(min(hours * 3600.0 / interval, BUFFER_MAX_ITEMS)), 1)
+    cap = ANDROID_BUFFER_MAX_ITEMS if IS_ANDROID else BUFFER_MAX_ITEMS
+    limit = max(int(min(hours * 3600.0 / interval, cap)), 1)
     d = os.environ.get("SERVERSTATS_SPOOL_DIR") or _state_dir()
-    return _Backlog(limit, os.path.join(d, "backlog.jsonl") if d else None)
+    return _Backlog(limit, os.path.join(d, "backlog.jsonl") if d else None,
+                    max_age=hours * 3600.0)
 
 
 def _transient(code):
@@ -2766,6 +3699,12 @@ def run_agent(args, argv):
     failures = 0
     snapshot = None
     can_update = updates_enabled()
+    if IS_ANDROID:
+        # GPS runs at its own cadence on its own thread, and battery/cellular on
+        # a second one, so a Termux:API call that takes seconds (or hangs until
+        # its timeout) never holds up a report.
+        _ANDROID.start(interval, getattr(args, "gps_interval", GPS_INTERVAL))
+        print(_ANDROID.startup_line(), flush=True)
     backlog = _make_backlog(getattr(args, "buffer_hours", 0.0), interval)
     takes = None          # reports per chunk the server accepts; None = not heard yet, 0 = it doesn't
     rejected = False      # the last answer was a refusal (bad token, login redirect...), not "away"
@@ -2775,7 +3714,8 @@ def run_agent(args, argv):
         print("found %d buffered report(s) from before" % len(backlog), flush=True)
     print("serverstats-agent %s reporting to %s every %ss (remote updates %s, %s)"
           % (VERSION, args.url, interval, "on" if can_update else "off",
-             "buffering up to %d reports while the server is away" % backlog.limit if backlog is not None else "no buffering"),
+             "buffering up to %d reports (%gh) while the server is away"
+             % (backlog.limit, (backlog.max_age or 0) / 3600.0) if backlog is not None else "no buffering"),
           flush=True)
     while True:
         started = time.monotonic()
@@ -2917,8 +3857,14 @@ def main():
     ap.add_argument("--interval", type=float, default=float(env("SERVERSTATS_INTERVAL", "15")), help="seconds between reports")
     ap.add_argument("--sample", type=float, default=1.0, help="CPU sampling window in seconds")
     ap.add_argument("--max-procs", type=int, default=int(env("SERVERSTATS_MAX_PROCS", "500")), help="report at most N processes (0 = all)")
-    ap.add_argument("--buffer-hours", type=float, default=float(env("SERVERSTATS_BUFFER_HOURS", "24")),
+    # A phone defaults to the full 48 hours: it is often offline exactly while
+    # it is collecting the track that matters most, and after two days flat its
+    # battery is gone anyway.
+    ap.add_argument("--buffer-hours", type=float,
+                    default=float(env("SERVERSTATS_BUFFER_HOURS", "48" if IS_ANDROID else "24")),
                     help="keep this many hours of reports while the server is away, up to 48 (0 = don't)")
+    ap.add_argument("--gps-interval", type=float, default=float(env("SERVERSTATS_GPS_INTERVAL", "5")),
+                    help="Android: seconds between GPS fix attempts (its own loop, default 5)")
     ap.add_argument("--ca-file", default=env("SERVERSTATS_CA_FILE"), help="custom CA bundle for self-signed setups")
     ap.add_argument("--log-file", default=env("SERVERSTATS_LOG_FILE"),
                     help="agent mode: write output to this file (rotated at 1 MB) instead of stdout/stderr")

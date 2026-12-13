@@ -108,6 +108,38 @@ function fmtStarted(ts) {
   return new Date(ts * 1000).toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 const serverNow = () => Date.now() / 1000 + state.skew;
+
+// -- phones (Android hosts) -------------------------------------------------
+const isPhone = (host) => host && host.platform === 'android';
+const fmtDbm = (n) => (n == null || !isFinite(n) ? '—' : `${Math.round(n)} dBm`);
+// The usual LTE reading of RSRP, which is also how Android's own 0-4 level
+// splits it: anything at -85 and up is as good as it gets.
+const SIGNAL_STEPS = [[-85, 'Excellent'], [-95, 'Good'], [-105, 'Fair'], [-115, 'Poor']];
+const signalWords = (dbm) => (dbm == null ? 'No signal' : (SIGNAL_STEPS.find(([d]) => dbm >= d) || [0, 'No signal'])[1]);
+// Bars out of 4, from the level the radio reported or else from the dBm.
+function signalBars(cell) {
+  if (!cell) return null;
+  if (cell.level != null && isFinite(cell.level)) return Math.round(cell.level);
+  if (cell.dbm == null) return null;
+  const i = SIGNAL_STEPS.findIndex(([d]) => cell.dbm >= d);
+  return i < 0 ? 0 : 4 - i;
+}
+const fmtSignal = (cell) => {
+  const bars = signalBars(cell);
+  if (cell && cell.dbm != null) return fmtDbm(cell.dbm);
+  return bars == null ? '—' : `${bars}/4`;
+};
+const CHARGING = new Set(['CHARGING', 'FULL']);
+const isCharging = (b) => !!(b && CHARGING.has(String(b.status || '').toUpperCase()));
+const fmtBattery = (b) => (b && b.percent != null ? `${Math.round(b.percent)}%` : '—');
+// Distance, the way someone reading a map wants it.
+const fmtMetres = (m) => {
+  if (m == null || !isFinite(m)) return '—';
+  if (m < 1000) return `${m < 10 ? m.toFixed(1) : Math.round(m)} m`;
+  return `${(m / 1000).toFixed(m < 10000 ? 2 : 1)} km`;
+};
+const fmtLatLon = (lat, lon) => `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+const fmtSpeed = (mps) => (mps == null || !isFinite(mps) ? '—' : `${(mps * 3.6).toFixed(1)} km/h`);
 const level = (pct) => (pct >= 90 ? 'critical' : pct >= 75 ? 'warning' : 'normal');
 
 function fullestDisk(host) {
@@ -320,7 +352,7 @@ function tile(label, value, sub) {
 function subline(host) {
   const parts = [
     host.description,
-    host.os,
+    isPhone(host) ? ((host.android || {}).device || 'Android') : host.os,
     host.cpu && `${host.cpu.count} cores`,
     host.memory && `${fmtBytes(host.memory.total)} RAM`,
   ].filter(Boolean);
@@ -442,7 +474,12 @@ function updateCard(card, host, trend = {}) {
   const foot = $('.card-foot', card);
   const age = host.last_seen ? host.server_time - host.last_seen : null;
   const item = (label, value) => h('span', null, label + ' ', h('b', { text: value }));
+  const phone = host.phone || {};
   foot.replaceChildren(...[
+    // A phone's card leads with what you'd check first on a phone.
+    phone.battery && item('Battery', fmtBattery(phone.battery) + (isCharging(phone.battery) ? ' ⚡' : '')),
+    phone.cellular && item('Signal', fmtSignal(phone.cellular)),
+    phone.fix && item('GPS fix', fmtAgo(serverNow() - phone.fix.t)),
     host.uptime != null && item('Up', fmtDuration(host.uptime)),
     item(host.status === 'online' ? 'Updated' : 'Last seen', fmtAgo(age)),
   ].filter(Boolean));
@@ -522,6 +559,7 @@ function renderDetail(name) {
   });
   $('#proc-more').addEventListener('click', () => { proc.limit = Infinity; drawProcs(); });
 
+  let first = true;
   async function loadHost() {
     const before = Date.now() / 1000;
     try {
@@ -536,6 +574,12 @@ function renderDetail(name) {
       throw e;
     }
     state.skew = host.server_time - before;
+    // Only now do we know whether this is a phone, and the track and the
+    // battery/signal history are fetched only for phones: kick them once.
+    if (first) {
+      first = false;
+      if (isPhone(host)) { loadTrack(); loadHistory(true); }
+    }
     if (frozen) return; // viewing history: keep the page still (see freeze)
     drawLive();
   }
@@ -546,6 +590,8 @@ function renderDetail(name) {
     drawHost();
     drawTemps();
     drawGpu();
+    drawClock();
+    drawPhone();
     drawDocker();
     drawProcs();
   }
@@ -578,6 +624,7 @@ function renderDetail(name) {
 
   let historySeq = 0;
   let historyAt = 0;
+  let phoneHistory = null;
   async function loadHistory(force) {
     // A zoomed-in window is in the past and doesn't change.
     if (!force && zoom) return;
@@ -586,10 +633,17 @@ function renderDetail(name) {
     const seq = ++historySeq;
     const charts = document.querySelectorAll('.chart');
     charts.forEach((c) => c.classList.add('loading'));
+    const window = zoom ? `start=${zoom.x0}&end=${zoom.x1}` : `hours=${state.range}`;
     try {
-      const data = await api(`/api/hosts/${enc}/history?` + (zoom ? `start=${zoom.x0}&end=${zoom.x1}` : `hours=${state.range}`));
+      // Battery and signal live in their own tables (they're never rolled up),
+      // so they come from their own endpoint, over the same window.
+      const [data, phone] = await Promise.all([
+        api(`/api/hosts/${enc}/history?${window}`),
+        isPhone(host) ? api(`/api/hosts/${enc}/phone-history?${window}`) : null,
+      ]);
       if (seq !== historySeq) return; // a newer range was picked meanwhile
       history = data;
+      phoneHistory = phone;
       historyAt = Date.now();
       if (!frozen || force) drawCharts();
     } finally {
@@ -667,6 +721,8 @@ function renderDetail(name) {
       host.kernel && `kernel ${host.kernel}`,
       host.arch,
       host.hostname && host.hostname !== host.name && `hostname ${host.hostname}`,
+      isPhone(host) && (host.android || {}).device,
+      isPhone(host) && (host.android || {}).api && `Android API ${host.android.api}`,
       host.mode === 'ssh' ? `SSH ${host.target}` : `agent ${host.agent_version || ''}`.trim(),
       host.host_key,
     ].filter(Boolean);
@@ -690,18 +746,39 @@ function renderDetail(name) {
     const net = host.net || {};
     const tasks = host.tasks || {};
     const hot = hottest(host.temps);
+    const phone = host.phone || {};
+    const battery = phone.battery || host.battery;
+    const cell = phone.cellular || host.cellular;
+    // A phone reports no overall CPU % and no load average: Android blocks the
+    // files they come from. Those tiles say so rather than reading 0%.
+    const cpuSub = host.load ? `${host.cpu.count} cores · load ${host.load.map((l) => l.toFixed(2)).join(' ')}`
+      : host.cpu.online != null && host.cpu.online !== host.cpu.count
+        ? `${host.cpu.online} of ${host.cpu.count} cores online` : `${host.cpu.count} cores`;
     tiles.replaceChildren(
-      tile('CPU', fmtPct(host.cpu.percent), `${host.cpu.count} cores`
-        + (host.platform === 'windows' ? '' : ` · load ${(host.load || []).map((l) => l.toFixed(2)).join(' ')}`)),
+      host.cpu.percent == null
+        ? tile('CPU', '—', `${cpuSub} · not available on this host`)
+        : tile('CPU', fmtPct(host.cpu.percent), cpuSub),
+      ...(host.cpu.visible_percent != null
+        ? [tile('CPU · agent', fmtPct(host.cpu.visible_percent), 'the processes the agent can see')] : []),
       tile('Memory', fmtPct(mem.percent),
         `${fmtBytes(mem.used)} of ${fmtBytes(mem.total)}` + (mem.swap_total ? ` · swap ${fmtBytes(mem.swap_used)}` : '')),
-      tile('Disk I/O busy', fmtPct(dio.util), `read ${fmtRate(dio.read_rate)} · write ${fmtRate(dio.write_rate)}`),
+      ...(battery ? [tile('Battery', fmtBattery(battery),
+        [isCharging(battery) ? '⚡ charging' : (battery.status || '').toLowerCase().replace(/_/g, ' ') || null,
+          battery.temp != null ? fmtTemp(battery.temp) : null].filter(Boolean).join(' · '))] : []),
+      ...(cell ? [tile('Signal', fmtSignal(cell),
+        [cell.type ? cell.type.toUpperCase() : null, cell.operator || null, signalWords(cell.dbm)]
+          .filter(Boolean).join(' · '))] : []),
+      ...(phone.fix ? [tile('Last GPS fix', fmtAgo(serverNow() - phone.fix.t),
+        `${fmtLatLon(phone.fix.lat, phone.fix.lon)} · ±${fmtMetres(phone.fix.accuracy)}`)] : []),
+      ...(dio.util == null
+        ? [] : [tile('Disk I/O busy', fmtPct(dio.util), `read ${fmtRate(dio.read_rate)} · write ${fmtRate(dio.write_rate)}`)]),
       tile('Storage (fullest)', disk ? fmtPct(disk.percent) : '—',
         disk ? `${disk.mount} · ${fmtBytes(disk.free ?? disk.total - disk.used)} free` : 'no filesystems'),
       ...(hot ? [tile('Temperature', fmtTemp(hot.temp), hot.name)] : []),
       tile('Network in', fmtRate(net.rx_rate), `out ${fmtRate(net.tx_rate)}`),
       tile('Tasks', fmtNum(tasks.total),
-        `${fmtNum(tasks.running)} running · ${fmtNum(tasks.threads)} threads` + (tasks.zombie ? ` · ${tasks.zombie} zombie` : '')),
+        `${fmtNum(tasks.running)} running · ${fmtNum(tasks.threads)} threads`
+        + (tasks.zombie ? ` · ${tasks.zombie} zombie` : '') + (isPhone(host) ? ' · Termux only' : '')),
       tile('Uptime', fmtDuration(host.uptime), `updated ${fmtAgo(age)}`),
     );
 
@@ -730,7 +807,7 @@ function renderDetail(name) {
   // Stacks the user has expanded to show their containers.
   const expanded = new Set();
 
-  const TEMP_KINDS = { cpu: 'CPU', gpu: 'GPU', disk: 'Drives', board: 'Board', other: 'Other' };
+  const TEMP_KINDS = { cpu: 'CPU', gpu: 'GPU', disk: 'Drives', board: 'Board', battery: 'Battery', other: 'Other' };
 
   function drawTemps() {
     const temps = host.temps || [];
@@ -790,6 +867,122 @@ function renderDetail(name) {
         h('td', { class: 'num', text: fmtTemp(a.temp) }),
         h('td', { class: 'num', text: a.shared_used == null ? '—' : fmtBytes(a.shared_used) }));
     }) : [h('tr', null, h('td', { colspan: 5, class: 'muted', text: 'No GPU data yet' }))]));
+  }
+
+  // -- phones: the CPU clock proxy, and where the phone is -------------------
+
+  function drawClock() {
+    const clock = host.cpu_clock;
+    // Hidden unless the clock actually moves: on some phones the governor pins
+    // every core at its maximum, and a constant 100% reads as a meaning it hasn't.
+    const show = !!(clock && clock.cores && clock.cores.length && clock.moving);
+    $('#clock-card').hidden = !show;
+    if (!show) return;
+    $('#clock-count').textContent = `${clock.cores.length} cores`;
+    // cpufreq reports kHz; show MHz below a gigahertz, where phones spend
+    // most of their time.
+    const ghz = (khz) => (khz >= 1e6 ? `${(khz / 1e6).toFixed(2)} GHz` : `${Math.round(khz / 1e3)} MHz`);
+    $('#clock-table tbody').replaceChildren(...clock.cores.map((c) => h('tr', null,
+      h('td', null, h('b', { text: `Core ${c.id}` })),
+      h('td', { class: 'num', text: ghz(c.cur) }),
+      h('td', { class: 'num muted', text: ghz(c.max) }),
+      h('td', null, meter(null, c.percent, `Core ${c.id}: ${ghz(c.cur)} of ${ghz(c.max)}`)))));
+  }
+
+  // The track range is its own thing: GPS comes every few seconds, so the
+  // ranges that suit the history charts are the wrong ones for a map.
+  let trackHours = loadPref('trackHours', 3);
+  let track = null;
+  let trackSeq = 0;
+  const gpsRangeBtns = [...document.querySelectorAll('#gps-range button')];
+  const markTrackRange = () => gpsRangeBtns.forEach((b) => {
+    b.setAttribute('aria-checked', String(Number(b.dataset.hours) === trackHours));
+  });
+  gpsRangeBtns.forEach((b) => b.addEventListener('click', () => {
+    trackHours = Number(b.dataset.hours);
+    savePref('trackHours', trackHours);
+    markTrackRange();
+    loadTrack();
+  }));
+  markTrackRange();
+
+  async function loadTrack() {
+    if (!isPhone(host)) return;
+    const seq = ++trackSeq;
+    const map = $('#gps-map');
+    map.classList.add('loading');
+    try {
+      const data = await api(`/api/hosts/${enc}/track?hours=${trackHours}`);
+      if (seq !== trackSeq) return;
+      track = data;
+      drawPhone();
+    } finally {
+      if (seq === trackSeq) map.classList.remove('loading');
+    }
+  }
+
+  function drawPhone() {
+    const card = $('#android-card');
+    card.hidden = !isPhone(host);
+    if (card.hidden) return;
+    markTrackRange();
+    const phone = host.phone || {};
+    const loc = host.location || {};
+    const fix = phone.fix;
+    const now = serverNow();
+
+    // Downloads: the same range as the map, as a file a mapping tool or a
+    // spreadsheet can open.
+    const range = `?hours=${trackHours}`;
+    $('#gps-gpx').href = `/api/hosts/${enc}/track.gpx${range}`;
+    $('#gps-csv').href = `/api/hosts/${enc}/track.csv${range}`;
+
+    let state = '';
+    if (!(host.android || {}).api && !fix && !track) state = 'Waiting for the first GPS fix.';
+    else if (loc.throttled) {
+      state = 'Fixes are arriving about 10 minutes apart: Android is throttling the app\'s location in the '
+        + 'background. Put com.termux.api in location_background_throttle_package_whitelist over adb '
+        + '(install-termux.sh prints the command), then restart the agent.';
+    } else if (((host.android || {}).missing || []).includes('location')) {
+      state = 'This host reports no location: Termux:API or termux-location is missing, or GPS was turned off '
+        + 'at install time (--no-gps).';
+    } else if (loc.error && !fix) {
+      state = `No position yet: ${loc.error}`;
+    }
+    $('#gps-state').hidden = !state;
+    $('#gps-state').textContent = state;
+
+    $('#gps-tiles').replaceChildren(
+      tile('Last fix', fix ? fmtAgo(now - fix.t) : '—',
+        fix ? fmtLatLon(fix.lat, fix.lon) : 'nothing recorded yet'),
+      tile('Accuracy', fix ? `±${fmtMetres(fix.accuracy)}` : '—',
+        fix && fix.accuracy != null ? 'where the phone could be' : 'not reported'),
+      ...(track && track.total ? [
+        tile('Fixes', fmtNum(track.total), `in ${fmtSpan(trackHours)}`),
+        tile('Distance', fmtMetres(trackLength(track)), 'along the track shown'),
+      ] : []),
+    );
+
+    trackMap($('#gps-map'), { track, host: host.name,
+      empty: track ? `No GPS fixes in the last ${fmtSpan(trackHours)}.` : 'Loading the track…' });
+
+    const notes = [];
+    if (track && track.stride > 1) {
+      notes.push(`Showing every ${track.stride}th of ${fmtNum(track.total)} fixes; the downloads and the stored `
+        + 'track have all of them.');
+    } else if (track && track.total) {
+      notes.push(`All ${fmtNum(track.total)} fixes in this range.`);
+    }
+    if (loc.dropped) notes.push(`${fmtNum(loc.dropped)} fix(es) were dropped before they could be sent.`);
+    notes.push(tileTemplate()
+      // Worth saying plainly: with tiles on, opening this page asks the tile
+      // host for the squares around the phone, so it learns roughly where it is.
+      ? 'Map tiles come from the server configured in settings.map_tiles, so opening this page tells that '
+        + 'tile host roughly where the phone is. Download the range as GPX for a mapping tool, or CSV for '
+        + 'a spreadsheet.'
+      : 'Drawn without map tiles, so nothing is fetched from outside this server: the grid and scale bar '
+        + 'are in metres. Download the range as GPX for a mapping tool, or CSV for a spreadsheet.');
+    $('#gps-note').textContent = notes.join(' ');
   }
 
   function drawDocker() {
@@ -1101,7 +1294,10 @@ function renderDetail(name) {
       { label: '15 min', slot: 3, points: pick('load15') },
     ];
     const ncores = (host && host.cpu && host.cpu.count) || 1;
-    card('load', 'Load average', { ...common, title: 'Load average', count: true, fmt: fmtCount, series: load }, {
+    // Android won't let the agent read /proc/loadavg, so a phone has no load
+    // average at all: the card goes rather than drawing a flat zero.
+    $('#chart-load-card').hidden = host && host.cpu && host.load == null;
+    if (!$('#chart-load-card').hidden) card('load', 'Load average', { ...common, title: 'Load average', count: true, fmt: fmtCount, series: load }, {
       mode: 'fill', fmt: fmtCount,
       caption: `Average over ${spanText}. A full ring is every one of ${ncores} core${ncores === 1 ? '' : 's'} busy`,
       series: load.map((q) => {
@@ -1112,15 +1308,55 @@ function renderDetail(name) {
 
     const tempC = pick('temp');
     const temp = tempC.map((q) => ({ t: q.t, v: cToF(q.v) }));  // plotted in °F
-    $('#chart-temp-card').hidden = !temp.length;
-    if (temp.length) {
+    // A phone's battery temperature is its own reading, kept in its own table.
+    const battTempC = ((phoneHistory || {}).battery || []).filter((r) => r.temp != null)
+      .map((r) => ({ t: r.t, v: r.temp }));
+    const tempSeries = [
+      ...(temp.length ? [{ label: 'Hottest sensor', slot: 1, points: temp, avgC: avg(tempC) }] : []),
+      ...(battTempC.length ? [{ label: 'Battery', slot: 2,
+        points: battTempC.map((q) => ({ t: q.t, v: cToF(q.v) })), avgC: avg(battTempC) }] : []),
+    ];
+    $('#chart-temp-card').hidden = !tempSeries.length;
+    if (tempSeries.length) {
       card('temp', 'Temperature', {
         ...common, title: 'Temperature', count: true, fmt: fmtF,
-        series: [{ label: 'Hottest sensor', slot: 1, points: temp }],
+        series: tempSeries.map((q) => ({ label: q.label, slot: q.slot, points: q.points })),
       }, {
         // the ring uses the overview's fixed scale: 0-100 °C (32-212 °F)
         mode: 'fill', fmt: fmtTemp, caption: `Average over ${spanText}. A full ring is 212 °F`,
-        series: [{ label: 'Hottest sensor', slot: 1, value: avg(tempC), pct: avg(tempC) }],
+        series: tempSeries.map((q) => ({ label: q.label, slot: q.slot, value: q.avgC, pct: q.avgC })),
+      });
+    }
+
+    // -- a phone's own charts: battery and signal ----------------------------
+    const batt = ((phoneHistory || {}).battery || []).filter((r) => r.percent != null)
+      .map((r) => ({ t: r.t, v: r.percent, extra: r.charging ? 'charging' : 'on battery' }));
+    $('#chart-battery-card').hidden = !batt.length;
+    if (batt.length) {
+      card('battery', 'Battery', {
+        ...common, title: 'Battery', yMax: 100, fmt: fmtPct,
+        series: [{ label: 'Charge', slot: 1, points: batt }],
+      }, {
+        mode: 'fill', fmt: fmtPct, caption: `Average over ${spanText}`,
+        series: [{ label: 'Charge', slot: 1, value: avg(batt) }],
+      });
+    }
+
+    const signal = ((phoneHistory || {}).signal || []).filter((r) => r.dbm != null)
+      .map((r) => ({ t: r.t, v: r.dbm, extra: signalWords(r.dbm) }));
+    $('#chart-signal-card').hidden = !signal.length;
+    if (signal.length) {
+      const bars = ((phoneHistory || {}).signal || []).filter((r) => r.level != null);
+      card('signal', 'Cellular signal', {
+        // Signal strength is negative, so this chart needs a floor as well as a
+        // ceiling; -120 to -60 dBm is the usable range of an LTE RSRP.
+        ...common, title: 'Cellular signal', yRange: [-120, -60], yLabel: (v) => `${Math.round(v)} dBm`,
+        fmt: fmtDbm, series: [{ label: 'Signal', slot: 1, points: signal }],
+      }, {
+        mode: 'fill', fmt: (v) => (v == null ? '—' : `${v.toFixed(1)}/4 bars`),
+        caption: `Bars out of 4, averaged over ${spanText}`,
+        series: [{ label: 'Signal', slot: 1, value: bars.length ? bars.reduce((a, r) => a + r.level, 0) / bars.length : null,
+          pct: bars.length ? (100 * bars.reduce((a, r) => a + r.level, 0)) / bars.length / 4 : null }],
       });
     }
 
@@ -1267,11 +1503,13 @@ function renderDetail(name) {
     if (pickUser) { freeze(pick); drawCharts(); } else unfreeze();
   });
 
-  state.redraw = () => { drawCharts(); drawPeaks(); };
+  state.redraw = () => { drawCharts(); drawPeaks(); drawPhone(); };
   setupScanCard(name, () => host);
   every(5000, loadHost);
   every(30000, loadHistory);
   every(300000, loadPeaks);
+  // The track only exists for phones; loadTrack returns straight away otherwise.
+  every(15000, loadTrack);
 }
 
 // "5-minute", "42-minute", "3-hour"... for "N average".
@@ -1520,6 +1758,292 @@ function loadChart(container, opts) {
   });
 }
 
+// How far the phone travelled along a track, in metres. Fixes are a few metres
+// apart, so flat distances between neighbours add up accurately.
+function trackLength(track) {
+  const fixes = (track && track.fixes) || [];
+  let total = 0;
+  for (let i = 1; i < fixes.length; i++) {
+    const a = fixes[i - 1], b = fixes[i];
+    const dy = (b.lat - a.lat) * M_PER_DEG_LAT;
+    const dx = (b.lon - a.lon) * M_PER_DEG_LON * Math.cos(((a.lat + b.lat) / 2 * Math.PI) / 180);
+    total += Math.sqrt(dx * dx + dy * dy);
+  }
+  return total;
+}
+
+// -- the GPS track, drawn without map tiles ----------------------------------
+//
+// The page sends a strict Content-Security-Policy and has no build step, so
+// there are no external tiles and no mapping library: the track is an SVG
+// polyline over a metric grid with a scale bar. For "where was the drone", a
+// route with distances on it is what matters; for "what street was it over",
+// the download buttons hand the same fixes to a real mapping tool as GPX.
+//
+// Positions are projected flat, which is accurate to well under a metre over
+// the few kilometres a track like this covers: east-west metres shrink by
+// cos(latitude), and the aspect ratio is kept so the shape of the route is the
+// shape on the ground.
+const M_PER_DEG_LAT = 110574;
+const M_PER_DEG_LON = 111320;
+
+function projectFixes(fixes) {
+  const lat0 = fixes.reduce((a, f) => a + f.lat, 0) / fixes.length;
+  const lon0 = fixes.reduce((a, f) => a + f.lon, 0) / fixes.length;
+  const kx = M_PER_DEG_LON * Math.cos((lat0 * Math.PI) / 180);
+  return fixes.map((f) => ({ ...f, mx: (f.lon - lon0) * kx, my: (f.lat - lat0) * M_PER_DEG_LAT }));
+}
+
+// A grid spacing that gives a handful of lines across the view, in whole
+// metres or kilometres people recognise.
+function gridStep(metres) {
+  const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
+  return steps.find((v) => metres / v <= 6) || steps[steps.length - 1];
+}
+
+// -- optional map tiles ------------------------------------------------------
+// Off unless the operator set settings.map_tiles, which also adds the tile host
+// to the page's img-src. With tiles the map switches to Web Mercator, the
+// projection the tiles themselves are drawn in, so the two line up.
+const TILE = 256;
+const tileTemplate = () => (state.meta && state.meta.map_tiles) || '';
+const MAX_TILES = 80;          // a screenful; never a whole continent of requests
+const MAX_ZOOM = 19;
+
+// Web Mercator, in pixels at a given zoom.
+const mercX = (lon, z) => ((lon + 180) / 360) * TILE * 2 ** z;
+const mercY = (lat, z) => {
+  const r = (Math.min(Math.max(lat, -85.05), 85.05) * Math.PI) / 180;
+  return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * TILE * 2 ** z;
+};
+// How many metres one pixel covers, for the scale bar.
+const mercMetres = (lat, z) => (156543.03392 * Math.cos((lat * Math.PI) / 180)) / 2 ** z;
+
+// The largest zoom at which the track still fits the viewport, tiles capped.
+function fitZoom(fixes, w, h, pad) {
+  const lats = fixes.map((f) => f.lat), lons = fixes.map((f) => f.lon);
+  const [la0, la1] = [Math.min(...lats), Math.max(...lats)];
+  const [lo0, lo1] = [Math.min(...lons), Math.max(...lons)];
+  for (let z = MAX_ZOOM; z > 0; z--) {
+    const padPx = pad / mercMetres((la0 + la1) / 2, z);
+    const dx = Math.abs(mercX(lo1, z) - mercX(lo0, z)) + 2 * padPx;
+    const dy = Math.abs(mercY(la0, z) - mercY(la1, z)) + 2 * padPx;
+    if (dx <= w && dy <= h) return z;   // tileLayer caps how many tiles that costs
+  }
+  return 1;
+}
+
+// The tile images covering the view, as <image> elements placed in it.
+function tileLayer(tpl, z, left, top, w, h) {
+  const g = svg('g', { class: 'map-tiles' });
+  const n = 2 ** z;
+  const x0 = Math.floor(left / TILE), x1 = Math.floor((left + w) / TILE);
+  const y0 = Math.floor(top / TILE), y1 = Math.floor((top + h) / TILE);
+  const subs = ['a', 'b', 'c'];
+  let i = 0;
+  for (let ty = y0; ty <= y1; ty++) {
+    if (ty < 0 || ty >= n) continue;
+    for (let tx = x0; tx <= x1; tx++) {
+      if (++i > MAX_TILES) return g;
+      const url = tpl.replace('{z}', z).replace('{x}', ((tx % n) + n) % n).replace('{y}', ty)
+        .replace('{s}', subs[Math.abs(tx + ty) % subs.length]);
+      g.append(svg('image', {
+        href: url, x: tx * TILE - left, y: ty * TILE - top, width: TILE, height: TILE,
+        decoding: 'async', 'aria-hidden': 'true',
+      }));
+    }
+  }
+  return g;
+}
+
+// The same track over map tiles. Everything about the route is drawn exactly as
+// it is without them; only the projection and the backdrop differ.
+function tiledMap(container, opts, fixes) {
+  const { track, host } = opts;
+  const tpl = tileTemplate();
+  const W = Math.max(container.clientWidth, 280);
+  const H = Math.max(Math.min(Math.round(W * 0.62), 520), 240);
+  const last = fixes[fixes.length - 1];
+  const z = fitZoom(fixes, W, H, Math.max(last.accuracy || 0, 20));
+  const px = fixes.map((f) => ({ ...f, px: mercX(f.lon, z), py: mercY(f.lat, z) }));
+  const end = px[px.length - 1];   // the latest fix, projected
+  const xs = px.map((p) => p.px), ys = px.map((p) => p.py);
+  const left = (Math.min(...xs) + Math.max(...xs)) / 2 - W / 2;
+  const top = (Math.min(...ys) + Math.max(...ys)) / 2 - H / 2;
+  const X = (p) => p.px - left;
+  const Y = (p) => p.py - top;
+  const mPerPx = mercMetres(last.lat, z);
+
+  const root = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, width: W, height: H, tabindex: 0, role: 'img', class: 'track',
+    'aria-label': `GPS track of ${host}: ${fixes.length} fixes, latest ${fmtLatLon(last.lat, last.lon)}`,
+  });
+  container.append(root);
+  root.append(tileLayer(tpl, z, left, top, W, H));
+
+  if (end.accuracy) {
+    root.append(svg('circle', { class: 'map-accuracy', cx: X(end), cy: Y(end),
+      r: Math.max(end.accuracy / mPerPx, 2) }));
+  }
+  // drawn twice: a pale casing under the line, so it reads over any tile
+  const points = px.map((p) => `${X(p).toFixed(1)},${Y(p).toFixed(1)}`).join(' ');
+  root.append(svg('polyline', { class: 'map-casing', points }));
+  root.append(svg('polyline', { class: 'map-track', points }));
+  if (px.length <= 600) {
+    for (const p of px.slice(0, -1)) root.append(svg('circle', { class: 'map-dot', cx: X(p), cy: Y(p), r: 1.8 }));
+  }
+  root.append(svg('circle', { class: 'map-start', cx: X(px[0]), cy: Y(px[0]), r: 4 }));
+  root.append(svg('circle', { class: 'map-last', cx: X(end), cy: Y(end), r: 5.5 }));
+  if (end.bearing != null && end.speed) {
+    const a = ((end.bearing - 90) * Math.PI) / 180;
+    root.append(svg('line', { class: 'map-heading', x1: X(end), y1: Y(end),
+      x2: X(end) + Math.cos(a) * 18, y2: Y(end) + Math.sin(a) * 18 }));
+  }
+
+  // scale bar, in whole metres or kilometres
+  const barMetres = gridStep((W / 4) * mPerPx);
+  const barPx = barMetres / mPerPx;
+  const by = H - 14;
+  for (const [x1, x2, y1, y2] of [[12, 12 + barPx, by, by], [12, 12, by - 4, by + 4],
+                                  [12 + barPx, 12 + barPx, by - 4, by + 4]]) {
+    root.append(svg('line', { class: 'map-scale', x1, x2, y1, y2 }));
+  }
+  const label = svg('text', { class: 'map-label', x: 12 + barPx + 6, y: by + 4 });
+  label.textContent = fmtMetres(barMetres);
+  root.append(label);
+  // The tile provider's attribution: their terms ask for it, so it is on the map.
+  const credit = (state.meta && state.meta.map_attribution) || '';
+  if (credit) {
+    const c = svg('text', { class: 'map-credit', x: W - 8, y: H - 6, 'text-anchor': 'end' });
+    c.textContent = credit;
+    root.append(c);
+  }
+
+  trackHover(root, px, X, Y, W, H);
+}
+
+function trackMap(container, opts) {
+  const { track, host } = opts;
+  const fixes = (track && track.fixes) || [];
+  container.replaceChildren();
+  if (!fixes.length) {
+    container.append(h('p', { class: 'muted', text: opts.empty || 'No GPS fixes in this range.' }));
+    return;
+  }
+  if (tileTemplate()) return tiledMap(container, opts, fixes);
+
+  const W = Math.max(container.clientWidth, 280);
+  const H = Math.max(Math.min(Math.round(W * 0.62), 520), 240);
+  const M = 34; // room for the axis labels
+  const pts = projectFixes(fixes);
+  const last = pts[pts.length - 1];
+  // The view has to hold the route and the accuracy circle around its last point.
+  const pad = Math.max(last.accuracy || 0, 0);
+  const xs = pts.map((p) => p.mx), ys = pts.map((p) => p.my);
+  let [x0, x1] = [Math.min(...xs) - pad, Math.max(...xs) + pad];
+  let [y0, y1] = [Math.min(...ys) - pad, Math.max(...ys) + pad];
+  // A phone that hasn't moved is a point, not a route: show it at a readable
+  // scale instead of dividing by a span of zero.
+  const span = Math.max(x1 - x0, y1 - y0, 20);
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  const iw = W - 2 * M, ih = H - 2 * M;
+  // One scale for both axes, so the route isn't stretched.
+  const scale = Math.min(iw, ih) / (span * 1.08);
+  const X = (m) => W / 2 + (m - cx) * scale;
+  const Y = (m) => H / 2 - (m - cy) * scale;   // north is up
+
+  const root = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, width: W, height: H, tabindex: 0, role: 'img', class: 'track',
+    'aria-label': `GPS track of ${host}: ${fixes.length} fixes, latest ${fmtLatLon(last.lat, last.lon)}`,
+  });
+  container.append(root);
+
+  // grid, labelled in metres from the middle of the view
+  const step = gridStep(span);
+  const grid = svg('g', { class: 'map-grid' });
+  for (let m = Math.ceil((cx - span / 2) / step) * step; m <= cx + span / 2; m += step) {
+    grid.append(svg('line', { class: 'grid', x1: X(m), x2: X(m), y1: M, y2: H - M }));
+  }
+  for (let m = Math.ceil((cy - span / 2) / step) * step; m <= cy + span / 2; m += step) {
+    grid.append(svg('line', { class: 'grid', x1: M, x2: W - M, y1: Y(m), y2: Y(m) }));
+  }
+  root.append(grid);
+
+  // accuracy of the latest fix: how big the circle the phone could be anywhere in
+  if (last.accuracy) {
+    root.append(svg('circle', { class: 'map-accuracy', cx: X(last.mx), cy: Y(last.my), r: Math.max(last.accuracy * scale, 2) }));
+  }
+
+  // the route itself
+  root.append(svg('polyline', { class: 'map-track', points: pts.map((p) => `${X(p.mx).toFixed(1)},${Y(p.my).toFixed(1)}`).join(' ') }));
+  // every fix as a dot, as long as that stays readable
+  if (pts.length <= 600) {
+    for (const p of pts.slice(0, -1)) root.append(svg('circle', { class: 'map-dot', cx: X(p.mx), cy: Y(p.my), r: 1.8 }));
+  }
+  const first = pts[0];
+  root.append(svg('circle', { class: 'map-start', cx: X(first.mx), cy: Y(first.my), r: 4 }));
+  root.append(svg('circle', { class: 'map-last', cx: X(last.mx), cy: Y(last.my), r: 5.5 }));
+  // which way it was heading at the end
+  if (last.bearing != null && last.speed) {
+    const a = ((last.bearing - 90) * Math.PI) / 180;
+    root.append(svg('line', { class: 'map-heading', x1: X(last.mx), y1: Y(last.my),
+      x2: X(last.mx) + Math.cos(a) * 18, y2: Y(last.my) + Math.sin(a) * 18 }));
+  }
+
+  // scale bar, north arrow
+  const barMetres = gridStep(span / 2);
+  const barPx = barMetres * scale;
+  const by = H - 14;
+  root.append(svg('line', { class: 'map-scale', x1: M, x2: M + barPx, y1: by, y2: by }));
+  root.append(svg('line', { class: 'map-scale', x1: M, x2: M, y1: by - 4, y2: by + 4 }));
+  root.append(svg('line', { class: 'map-scale', x1: M + barPx, x2: M + barPx, y1: by - 4, y2: by + 4 }));
+  const scaleLabel = svg('text', { class: 'tick', x: M + barPx + 6, y: by + 4 });
+  scaleLabel.textContent = fmtMetres(barMetres);
+  root.append(scaleLabel);
+  const north = svg('text', { class: 'map-north', x: W - M + 8, y: M + 4, 'text-anchor': 'end' });
+  north.textContent = '↑ N';
+  root.append(north);
+
+  trackHover(root, pts, (p) => X(p.mx), (p) => Y(p.my), W, H);
+}
+
+// Hover (or tap): the nearest fix, with its time, position, speed and accuracy.
+// Shared by both maps; X and Y place a fix in whichever projection is in use.
+function trackHover(root, pts, X, Y, W, H) {
+  const hover = svg('circle', { class: 'map-hover', r: 6, visibility: 'hidden' });
+  const hit = svg('rect', { x: 0, y: 0, width: W, height: H, fill: 'transparent', class: 'hit' });
+  root.append(hover, hit);
+  const tip = $('#tooltip');
+  const nearest = (px, py) => pts.reduce((best, p) => {
+    const d = (X(p) - px) ** 2 + (Y(p) - py) ** 2;
+    return !best || d < best.d ? { p, d } : best;
+  }, null);
+
+  function show(e) {
+    const box = root.getBoundingClientRect();
+    const px = ((e.clientX - box.left) / box.width) * W;
+    const py = ((e.clientY - box.top) / box.height) * H;
+    const found = nearest(px, py);
+    if (!found) return;
+    const p = found.p;
+    hover.setAttribute('cx', X(p));
+    hover.setAttribute('cy', Y(p));
+    hover.setAttribute('visibility', 'visible');
+    tip.replaceChildren(
+      h('div', { class: 'tip-title', text: fmtClock(p.ts, true) }),
+      h('div', null, fmtLatLon(p.lat, p.lon)),
+      h('div', { class: 'muted' }, [p.accuracy != null && `±${fmtMetres(p.accuracy)}`,
+        p.alt != null && `${Math.round(p.alt)} m up`, p.speed != null && fmtSpeed(p.speed),
+        p.provider].filter(Boolean).join(' · ')));
+    tip.hidden = false;
+    tip.style.left = `${Math.min(e.clientX + 14, innerWidth - 240)}px`;
+    tip.style.top = `${e.clientY + 14}px`;
+  }
+  hit.addEventListener('pointermove', show);
+  hit.addEventListener('pointerdown', show);
+  hit.addEventListener('pointerleave', () => { hover.setAttribute('visibility', 'hidden'); tip.hidden = true; });
+}
+
 // -- line chart --------------------------------------------------------------
 
 function niceStep(raw) {
@@ -1529,6 +2053,14 @@ function niceStep(raw) {
 }
 
 function yScale(max, opts) {
+  // A statistic that lives below zero (cellular signal, in dBm) needs a floor
+  // as well as a ceiling, so `yRange` gives both and the baseline is the floor.
+  if (opts.yRange) {
+    const [lo, hi] = opts.yRange;
+    const step = (hi - lo) / 4;
+    return { bottom: lo, top: hi, ticks: [0, 1, 2, 3, 4].map((i) => lo + i * step),
+             label: opts.yLabel || ((v) => `${Math.round(v)}`) };
+  }
   if (opts.yMax) {
     const step = opts.yMax / 4;
     return { top: opts.yMax, ticks: [0, 1, 2, 3, 4].map((i) => i * step), label: (v) => `${+v.toFixed(1)}%` };
@@ -1717,7 +2249,8 @@ function lineChart(container, opts) {
   const hasData = visible.some((s) => s.points.some((p) => p.t >= x0));
   const maxV = Math.max(0, ...visible.flatMap((s) => s.points.map((p) => p.v)));
   const ys = yScale(maxV, opts);
-  const Y = (v) => M.t + ih - (Math.min(v, ys.top) / ys.top) * ih;
+  const lo = ys.bottom || 0;
+  const Y = (v) => M.t + ih - ((Math.max(Math.min(v, ys.top), lo) - lo) / (ys.top - lo)) * ih;
 
   // Legend doubles as the latest-value readout.
   const legend = h('div', { class: 'legend' });
@@ -1736,7 +2269,7 @@ function lineChart(container, opts) {
 
   // grid + y axis
   for (const t of ys.ticks) {
-    root.append(svg('line', { class: t === 0 ? 'baseline' : 'grid', x1: M.l, x2: W - M.r, y1: Y(t), y2: Y(t) }));
+    root.append(svg('line', { class: t === lo ? 'baseline' : 'grid', x1: M.l, x2: W - M.r, y1: Y(t), y2: Y(t) }));
     const label = svg('text', { class: 'tick', x: M.l - 8, y: Y(t) + 4, 'text-anchor': 'end' });
     label.textContent = ys.label(t);
     root.append(label);
@@ -1912,6 +2445,8 @@ function setupPrune() {
   const hostSel = $('#prune-host');
   const preview = $('#prune-preview');
   const go = $('#prune-go');
+  const phoneRow = $('#prune-phone-row');
+  const phoneBox = $('#prune-phone');
   let days = null;
   let seq = 0;
   let busy = false;
@@ -1928,14 +2463,25 @@ function setupPrune() {
     try {
       const p = await api(`/api/prune?days=${days}` + (host ? `&host=${encodeURIComponent(host)}` : ''));
       if (n !== seq) return;
-      if (!p.rows) {
+      // GPS tracks, battery and signal readings are never rolled up, so a prune
+      // is the only thing that can lose them: it leaves them alone unless asked.
+      const ph = p.phone || { rows: 0, bytes: 0 };
+      phoneRow.hidden = !ph.rows;
+      $('#prune-phone-size').textContent = ph.rows
+        ? `(${fmtNum(ph.rows)} readings, about ${fmtBytes(ph.bytes)}` + (ph.oldest ? `, from ${fmtDate(ph.oldest)})` : ')')
+        : '';
+      if (!p.rows && !ph.rows) {
         preview.textContent = `Nothing ${host ? `for ${host} ` : ''}is older than ${label()} (before ${fmtDate(p.cutoff)}).`;
         return;
       }
       const who = host || (p.hosts.length === 1 ? p.hosts[0] : `${p.hosts.length} hosts`);
-      preview.replaceChildren('This permanently deletes ', h('strong', { text: `${fmtNum(p.rows)} data points` }),
-        ` for ${who}, from ${fmtDate(p.oldest)} up to ${fmtDate(p.cutoff)}. It can't be undone.`);
-      go.disabled = busy;
+      const n2 = p.rows + (phoneBox.checked ? ph.rows : 0);
+      preview.replaceChildren('This permanently deletes ', h('strong', { text: `${fmtNum(n2)} data points` }),
+        ` for ${who}, from ${fmtDate(p.oldest || ph.oldest)} up to ${fmtDate(p.cutoff)}. It can't be undone.`,
+        ...(ph.rows && !phoneBox.checked
+          ? [' ', h('span', { class: 'muted', text: `${fmtNum(ph.rows)} GPS, battery and signal readings are kept.` })]
+          : []));
+      go.disabled = busy || !n2;
     } catch (e) {
       if (n === seq) preview.textContent = `Couldn't check: ${e.message}`;
     }
@@ -1954,21 +2500,27 @@ function setupPrune() {
     hostSel.replaceChildren(h('option', { value: '', text: 'All hosts' }), ...names.map((n) => h('option', { value: n, text: n })));
     hostSel.value = names.includes(current) ? current : '';
     if (days == null) days = 365;
+    phoneBox.checked = false;   // off by default, every time
     dialog.showModal();
     refresh();
   }
 
   hostSel.addEventListener('change', refresh);
+  phoneBox.addEventListener('change', refresh);
   go.addEventListener('click', async () => {
     const host = hostSel.value;
-    if (!confirm(`Delete all history older than ${label()} for ${host || 'all hosts'}? This can't be undone.`)) return;
+    if (!confirm(`Delete all history older than ${label()} for ${host || 'all hosts'}?`
+      + (phoneBox.checked ? ' GPS tracks, battery and signal readings go too.' : '')
+      + " This can't be undone.")) return;
     busy = true;
     go.disabled = true;
     preview.textContent = 'Deleting…';
     try {
-      const r = await apiPost('/api/prune', { days, host: host || null });
+      const r = await apiPost('/api/prune', { days, host: host || null, phone: phoneBox.checked });
       preview.textContent = r.rows
-        ? `Deleted ${fmtNum(r.rows)} data points` + (r.freed ? ` and freed ${fmtBytes(r.freed)}.` : '.')
+        ? `Deleted ${fmtNum(r.rows)} data points`
+          + (r.phone_rows ? ` (${fmtNum(r.phone_rows)} GPS, battery and signal readings)` : '')
+          + (r.freed ? ` and freed ${fmtBytes(r.freed)}.` : '.')
         : 'Nothing to delete.';
       route(); // re-fetch whatever page is open behind the dialog
     } catch (e) {
@@ -2004,6 +2556,15 @@ function setupDialog() {
       const name = $('#agent-name').value.trim();
       $('#agent-install').textContent =
         `${installer} --join ${quote(joinKey)}${name ? ' --name ' + quote(name) : ''}${docker}`;
+    }
+    if (joinKey) {
+      const tName = $('#termux-name').value.trim();
+      $('#termux-install').textContent =
+        `curl -fsSL ${origin}/api/agent/install-termux.sh | sh -s -- --url ${quote(origin)}`
+        + ` --join ${quote(joinKey)}${tName ? ' --name ' + quote(tName) : ''}`;
+    } else {
+      $('#termux-install').textContent =
+        `curl -fsSL ${origin}/api/agent/install-termux.sh | sh -s -- --url ${quote(origin)} --token ${token}`;
     }
     const gpu = $('#add-gpu').checked ? ' -Gpu' : '';
     const winInstaller = `& ([scriptblock]::Create((irm ${psQuote(origin + '/api/agent/install.ps1')}))) -Url ${psQuote(origin)}`;
@@ -2041,7 +2602,8 @@ function setupDialog() {
   });
   dialog.querySelector('[data-action="close"]').addEventListener('click', () => dialog.close());
   dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
-  ['#agent-name', '#agent-name-cfg', '#ssh-name', '#ssh-address', '#add-docker', '#add-gpu'].forEach((id) => $(id).addEventListener('input', update));
+  ['#agent-name', '#agent-name-cfg', '#termux-name', '#ssh-name', '#ssh-address', '#add-docker', '#add-gpu']
+    .forEach((id) => $(id).addEventListener('input', update));
   $('#rotate-join').addEventListener('click', async () => {
     if (!confirm('Make a new join key? The current one stops working for new hosts; hosts that already joined are unaffected.')) return;
     try {
@@ -2056,6 +2618,9 @@ function setupDialog() {
   dialog.querySelectorAll('[role="tab"]').forEach((tab) => tab.addEventListener('click', () => {
     dialog.querySelectorAll('[role="tab"]').forEach((t) => t.setAttribute('aria-selected', String(t === tab)));
     dialog.querySelectorAll('[data-panel]').forEach((p) => { p.hidden = p.dataset.panel !== tab.dataset.tab; });
+    // Docker is Linux and the GPU option is Windows: neither applies to a phone.
+    dialog.querySelectorAll('.dialog-docker').forEach((l) => { l.hidden = tab.dataset.tab === 'android'; });
+    if (tab.dataset.tab === 'android') $('#docker-warning').hidden = true;
   }));
 
   dialog.querySelectorAll('pre.code').forEach((pre) => pre.addEventListener('click', async () => {
@@ -2094,7 +2659,8 @@ async function boot() {
   window.addEventListener('scroll', () => { $('#tooltip').hidden = true; }, { passive: true });
   // Polling pauses while the tab is hidden; catch up as soon as it's visible.
   document.addEventListener('visibilitychange', () => { if (!document.hidden) state.ticks.forEach((t) => t()); });
-  route();
+  // Before the first view is drawn: it decides the signed-in name, how long a
+  // host may be quiet, and whether the GPS map has tiles behind it.
   try {
     state.meta = await api('/api/meta');
     if (state.meta.user) {
@@ -2103,6 +2669,7 @@ async function boot() {
       user.hidden = false;
     }
   } catch (e) { console.warn(e); }
+  route();
 }
 
 boot();

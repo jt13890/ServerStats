@@ -11,8 +11,22 @@ coarsest tier that still has enough detail for the requested range and fill
 in the not-yet-rolled-up recent part from the finer tiers. Nothing is
 deleted outright unless someone prunes it (Store.prune_older_than) or
 removes the host.
+
+Phone readings (Android hosts) are kept apart, in PHONE_TABLES:
+
+  gps_fixes            every GPS fix, ~5 s apart
+  battery_readings     battery percentage, charge state and temperature
+  cellular_readings    network type, operator and signal
+
+They are never averaged and never rolled up: a GPS track is a record of where
+the phone was, and an average of two positions is a place it never went. The
+only thing that deletes them is an explicit prune that asks for it
+(prune_older_than(..., phone=True)), or removing the host. Each row carries
+the agent's record ID as part of its primary key, so a report that is sent
+twice - a reply lost on the way, a resend from the backlog - stores it once.
 """
 
+import hashlib
 import json
 import logging
 import math
@@ -62,8 +76,19 @@ def _avg(m: str) -> str:
 
 
 # Tiers from finest to coarsest: (table, resolution seconds, rollup marker).
-# Every table holding a host's history (column `host`, timestamp `ts`).
+# Every table holding a host's rolled-up history (column `host`, timestamp `ts`).
 HOST_TABLES = ("history", "history_5m", "history_1h", "storage_history", "storage_1h", "load_snapshots")
+# Phone readings: same two columns, but never averaged, never rolled up and
+# never pruned unless a prune explicitly asks for them (see the module docstring).
+PHONE_TABLES = ("gps_fixes", "battery_readings", "cellular_readings")
+# Everything keyed by host name: what removing or renaming a host has to cover.
+ALL_HOST_TABLES = HOST_TABLES + PHONE_TABLES
+# Rough bytes per row, for telling someone how much space a prune would free
+# before they confirm it. Measured on a filled database, rounded up.
+PHONE_ROW_BYTES = {"gps_fixes": 112, "battery_readings": 88, "cellular_readings": 120}
+# A phone's clock can be off; its timestamps are shifted onto the server's, but
+# never by more than this (the same limit the backfill endpoint uses).
+MAX_CLOCK_OFFSET = 86400
 
 TIERS = (("history", 0, None), ("history_5m", 300, "m5"), ("history_1h", 3600, "h1"))
 log = logging.getLogger("serverstats")
@@ -82,6 +107,31 @@ class HostState:
 
 def _num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def clock_offset(now: float, device_now: float | None) -> float:
+    """How far to shift a device's timestamps to put them on the server's clock.
+
+    0.0 when the device sent no time of its own, or claims one more than a day
+    out: a wildly wrong clock is more likely a broken clock than a real one, and
+    shifting by it would scatter a phone's history across the chart.
+    """
+    if device_now is None or abs(now - device_now) >= MAX_CLOCK_OFFSET:
+        return 0.0
+    return now - device_now
+
+
+def _phone_rid(kind: str, rid, *parts) -> str:
+    """A record's own ID, which is what stops it being stored twice.
+
+    Agents send one with every record. Where one is missing (a hand-written
+    payload, an agent from before this existed) we derive a stable one from the
+    reading itself, so a resend still lands on the same row instead of doubling it.
+    """
+    if rid:
+        return str(rid)
+    seed = "|".join("" if p is None else repr(p) for p in parts)
+    return kind + ":" + hashlib.sha256(seed.encode()).hexdigest()[:24]
 
 
 def hottest_temp(data: dict) -> float | None:
@@ -238,6 +288,31 @@ class Store:
                 name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
                 hostname TEXT, created REAL NOT NULL
             );
+            -- Phone readings. `ts` is on the server's clock (the agent's is
+            -- corrected against it); `device_ts` and `fix_time` are what the
+            -- phone itself said, kept exactly as sent and never overwritten.
+            CREATE TABLE IF NOT EXISTS gps_fixes (
+                host TEXT NOT NULL, rid TEXT NOT NULL, ts REAL NOT NULL,
+                device_ts REAL, fix_time REAL,
+                lat REAL NOT NULL, lon REAL NOT NULL, alt REAL, accuracy REAL, vacc REAL,
+                bearing REAL, speed REAL, provider TEXT,
+                PRIMARY KEY (host, rid)
+            );
+            CREATE INDEX IF NOT EXISTS gps_host_ts ON gps_fixes (host, ts);
+            CREATE TABLE IF NOT EXISTS battery_readings (
+                host TEXT NOT NULL, rid TEXT NOT NULL, ts REAL NOT NULL, device_ts REAL,
+                percent REAL NOT NULL, status TEXT, plugged TEXT, health TEXT,
+                temp REAL, current REAL,
+                PRIMARY KEY (host, rid)
+            );
+            CREATE INDEX IF NOT EXISTS battery_host_ts ON battery_readings (host, ts);
+            CREATE TABLE IF NOT EXISTS cellular_readings (
+                host TEXT NOT NULL, rid TEXT NOT NULL, ts REAL NOT NULL, device_ts REAL,
+                type TEXT, operator TEXT, network TEXT, roaming INTEGER,
+                dbm REAL, level REAL, rsrp REAL, rsrq REAL, sinr REAL,
+                PRIMARY KEY (host, rid)
+            );
+            CREATE INDEX IF NOT EXISTS cellular_host_ts ON cellular_readings (host, ts);
             """
         )
         # Databases from earlier versions lack some metric columns.
@@ -285,6 +360,10 @@ class Store:
                     ],
                 )
             self._record_snapshot(host, data, m, now)
+            # Phone readings carry their own times (GPS fixes are 5 s apart, this
+            # report is one of every 15 s), so they're placed by them, shifted onto
+            # the server's clock - not all stamped with the moment the report arrived.
+            self._record_phone(host, data, clock_offset(now, data.get("collected_at")), now)
             self._db.execute(
                 "INSERT OR REPLACE INTO latest (host, received_at, data) VALUES (?,?,?)",
                 (host, now, json.dumps(data, separators=(",", ":"))),
@@ -294,6 +373,56 @@ class Store:
                 self.on_sample(host, prev, data)
             except Exception:
                 log.exception("sample hook failed")
+
+    # -- phone readings: stored once each, never averaged ---------------------
+
+    def _record_phone(self, host: str, data: dict, offset: float, now: float) -> dict:
+        """Store a report's GPS, battery and cellular readings (caller holds the lock).
+
+        `offset` puts the phone's timestamps on the server's clock. What the
+        phone said is kept alongside, untouched: for a fix that is both when it
+        collected the fix (device_ts) and when the receiver got it (fix_time).
+        Every row is keyed by the agent's record ID, so sending a report twice
+        stores each reading once. A reading that carries no time of its own is
+        filed at `now`. Returns how many rows each kind added.
+        """
+        out = {"fixes": 0, "battery": 0, "cellular": 0}
+        loc = data.get("location")
+        for f in (loc or {}).get("fixes") or []:
+            device_ts = f.get("fix_time") if f.get("fix_time") is not None else f["t"]
+            rid = _phone_rid("g", f.get("id"), device_ts, f["lat"], f["lon"])
+            cur = self._db.execute(
+                """INSERT OR IGNORE INTO gps_fixes
+                       (host, rid, ts, device_ts, fix_time, lat, lon, alt, accuracy, vacc, bearing, speed, provider)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (host, rid, device_ts + offset, f["t"], f.get("fix_time"), f["lat"], f["lon"], f.get("alt"),
+                 f.get("accuracy"), f.get("vacc"), f.get("bearing"), f.get("speed"), f.get("provider") or None))
+            out["fixes"] += cur.rowcount if cur.rowcount > 0 else 0
+        b = data.get("battery")
+        if b:
+            device_ts = b.get("t")
+            rid = _phone_rid("b", b.get("id"), device_ts, b["percent"], b.get("temp"))
+            cur = self._db.execute(
+                """INSERT OR IGNORE INTO battery_readings
+                       (host, rid, ts, device_ts, percent, status, plugged, health, temp, current)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (host, rid, device_ts + offset if device_ts is not None else now, device_ts, b["percent"],
+                 b.get("status") or None, b.get("plugged") or None, b.get("health") or None,
+                 b.get("temp"), b.get("current")))
+            out["battery"] += cur.rowcount if cur.rowcount > 0 else 0
+        c = data.get("cellular")
+        if c:
+            device_ts = c.get("t")
+            rid = _phone_rid("c", c.get("id"), device_ts, c.get("dbm"), c.get("type"))
+            cur = self._db.execute(
+                """INSERT OR IGNORE INTO cellular_readings
+                       (host, rid, ts, device_ts, type, operator, network, roaming, dbm, level, rsrp, rsrq, sinr)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (host, rid, device_ts + offset if device_ts is not None else now, device_ts,
+                 c.get("type") or None, c.get("operator") or None, c.get("network") or None, int(c.get("roaming") or 0),
+                 c.get("dbm"), c.get("level"), c.get("rsrp"), c.get("rsrq"), c.get("sinr")))
+            out["cellular"] += cur.rowcount if cur.rowcount > 0 else 0
+        return out
 
     def _record_snapshot(self, host: str, data: dict, m: dict, now: float) -> None:
         """Keep the busiest moment of each 5-minute slot (caller holds the lock)."""
@@ -313,23 +442,42 @@ class Store:
         self._db.execute("INSERT OR REPLACE INTO load_snapshots (host, slot, ts, load, data) VALUES (?,?,?,?,?)",
                          (host, slot, now, load, blob))
 
-    def record_backfill(self, host: str, samples: list, now: float | None = None) -> tuple[int, int]:
+    def record_backfill(self, host: str, samples: list, now: float | None = None,
+                        ts_offset: float | None = None) -> tuple[int, int, dict]:
         """Keep history an agent saved while the server was away: (stored, skipped).
 
-        History only. It never touches the host's latest sample (buffered data
-        must not make the host look online) and keeps no load snapshots (the
-        agent doesn't send a process list). Re-sending is harmless: samples
-        too close to an existing row are skipped, as are ones from the future
-        or too old to be safely placed before the roll-up.
+        It never touches the host's latest sample (buffered data must not make
+        the host look online) and keeps no load snapshots (the agent doesn't
+        send a process list). Re-sending is harmless: samples too close to an
+        existing row are skipped, as are ones from the future or too old to be
+        safely placed before the roll-up.
+
+        `ts_offset` is how far the agent's clock is behind the server's (see
+        clock_offset): history rows are filed by the corrected time, while what
+        the device itself said is kept as it was sent.
+
+        Phone readings in these reports (GPS, battery, cellular) are stored by
+        their own record IDs, not by that time gap: fixes 5 s apart are closer
+        together than any reporting interval, so the gap rule would throw away
+        most of a track. `stored` and `skipped` count history rows, as they
+        always have; `phone` counts the readings kept beside them.
         """
         now = time.time() if now is None else now
+        offset = ts_offset or 0.0   # how far the agent's clock is off (see clock_offset)
         oldest = now - (RAW_DAYS - 1) * DAY
         stored = skipped = 0
+        phone = {"fixes": 0, "battery": 0, "cellular": 0}
         done: list[float] = []  # timestamps of the history rows written
         done_storage: list[float] = []
         with self._lock, self._db:
             for data in samples:
-                ts = data.get("collected_at")
+                # The track is the point of buffering on a phone, so its readings
+                # are kept even where the history row beside them is a duplicate,
+                # or too old for the tier it would belong to.
+                for k, n in self._record_phone(host, data, offset, now).items():
+                    phone[k] += n
+                raw = data.get("collected_at")
+                ts = None if raw is None else raw + offset
                 if ts is None or ts > now or ts < oldest:
                     skipped += 1
                     continue
@@ -354,7 +502,7 @@ class Store:
                 done.append(ts)
                 stored += 1
             self._reroll(host, done, done_storage)
-        return stored, skipped
+        return stored, skipped, phone
 
     def _reroll(self, host: str, times: list[float], storage_times: list[float]) -> None:
         """Redo the roll-ups that already passed over `times`.
@@ -569,7 +717,7 @@ class Store:
             self._db.execute("DELETE FROM host_prefs WHERE name = ?", (name,))
             self._db.execute("DELETE FROM scans WHERE host = ?", (name,))
             self._db.execute("DELETE FROM meta WHERE key = ?", (f"offline:{name}",))
-            for table in ("enrolled", "latest", *HOST_TABLES):
+            for table in ("enrolled", "latest", *ALL_HOST_TABLES):
                 self._db.execute(f"DELETE FROM {table} WHERE {'name' if table == 'enrolled' else 'host'} = ?", (name,))
         self.states.pop(name, None)
 
@@ -592,7 +740,7 @@ class Store:
             self._db.execute("UPDATE scans SET host = ? WHERE host = ?", (new, old))
             self._db.execute("DELETE FROM meta WHERE key = ?", (f"offline:{new}",))
             self._db.execute("UPDATE meta SET key = ? WHERE key = ?", (f"offline:{new}", f"offline:{old}"))
-            for table in ("latest", *HOST_TABLES):
+            for table in ("latest", *ALL_HOST_TABLES):
                 self._db.execute(f"DELETE FROM {table} WHERE host = ?", (new,))
                 self._db.execute(f"UPDATE {table} SET host = ? WHERE host = ?", (new, old))
         state = self.states.pop(old, None)
@@ -688,7 +836,7 @@ class Store:
             # Drop data for hosts that were removed from the config.
             for (host,) in self._db.execute("SELECT DISTINCT host FROM latest").fetchall():
                 if host not in known_hosts:
-                    for table in ("latest", *HOST_TABLES):
+                    for table in ("latest", *ALL_HOST_TABLES):
                         self._db.execute(f"DELETE FROM {table} WHERE host = ?", (host,))
                     self.states.pop(host, None)
             for (host,) in self._db.execute("SELECT DISTINCT host FROM scans").fetchall():
@@ -696,35 +844,54 @@ class Store:
                     self._db.execute("DELETE FROM scans WHERE host = ?", (host,))
 
     def prune_preview(self, days: float, host: str | None = None) -> dict:
-        """What prune_older_than(days, host) would delete."""
+        """What prune_older_than(days, host) would delete.
+
+        `phone` is counted separately, because pruning leaves GPS fixes, battery
+        and cellular readings alone unless it is asked for them (see `phone=True`).
+        """
         cutoff = time.time() - days * DAY
         where = "ts < ?" + (" AND host = ?" if host else "")
         params = (cutoff, host) if host else (cutoff,)
         rows, oldest, hosts = 0, None, set()
+        phone = {"rows": 0, "bytes": 0, "oldest": None, "tables": {}}
         with self._lock:
-            for table in HOST_TABLES:
+            for table in ALL_HOST_TABLES:
                 n, lo = self._db.execute(f"SELECT COUNT(*), MIN(ts) FROM {table} WHERE {where}", params).fetchone()
-                rows += n
-                if lo is not None and (oldest is None or lo < oldest):
-                    oldest = lo
+                if table in PHONE_TABLES:
+                    phone["rows"] += n
+                    phone["bytes"] += n * PHONE_ROW_BYTES[table]
+                    phone["tables"][table] = n
+                    if lo is not None and (phone["oldest"] is None or lo < phone["oldest"]):
+                        phone["oldest"] = lo
+                else:
+                    rows += n
+                    if lo is not None and (oldest is None or lo < oldest):
+                        oldest = lo
                 hosts.update(h for (h,) in self._db.execute(f"SELECT DISTINCT host FROM {table} WHERE {where}", params))
-        return {"cutoff": cutoff, "rows": rows, "oldest": oldest, "hosts": sorted(hosts)}
+        return {"cutoff": cutoff, "rows": rows, "oldest": oldest, "hosts": sorted(hosts), "phone": phone}
 
-    def prune_older_than(self, days: float, host: str | None = None) -> dict:
+    def prune_older_than(self, days: float, host: str | None = None, phone: bool = False) -> dict:
         """Delete all history older than `days` (for one host, or all), then
-        give the space back to the filesystem."""
+        give the space back to the filesystem.
+
+        GPS fixes, battery and cellular readings are only touched with
+        `phone=True`: they are never rolled up, so a prune is the one thing that
+        can lose them, and that has to be asked for.
+        """
         cutoff = time.time() - days * DAY
         where = "ts < ?" + (" AND host = ?" if host else "")
         params = (cutoff, host) if host else (cutoff,)
+        tables = ALL_HOST_TABLES if phone else HOST_TABLES
         with self._lock:
             before = self._db_bytes()
             with self._db:
-                rows = sum(self._db.execute(f"DELETE FROM {table} WHERE {where}", params).rowcount
-                           for table in HOST_TABLES)
+                counts = {t: self._db.execute(f"DELETE FROM {t} WHERE {where}", params).rowcount for t in tables}
+            rows = sum(counts.values())
             if rows:
                 self._db.execute("VACUUM")
             after = self._db_bytes()
-        return {"cutoff": cutoff, "rows": rows, "freed": max(before - after, 0)}
+        return {"cutoff": cutoff, "rows": rows, "freed": max(before - after, 0), "phone": phone,
+                "phone_rows": sum(counts.get(t, 0) for t in PHONE_TABLES)}
 
     def _db_bytes(self) -> int:
         pages = self._db.execute("PRAGMA page_count").fetchone()[0]
@@ -939,6 +1106,90 @@ class Store:
             "storage": [{"mount": m, "used": u, "total": tot} for m, u, tot in mounts],
             "snapshot": self.load_moment(host, t, span),
         }
+
+    # -- phone readings: reads --------------------------------------------------
+
+    FIX_COLUMNS = ("ts", "device_ts", "fix_time", "lat", "lon", "alt", "accuracy", "vacc",
+                   "bearing", "speed", "provider")
+
+    def track(self, host: str, start: float, end: float, limit: int = 5000) -> dict:
+        """GPS fixes in [start, end), oldest first.
+
+        Every fix is kept, but a map can't draw a week of 5-second fixes, so a
+        longer range comes back evenly thinned - `total` says how many there
+        are and `stride` how many of them each returned fix stands for. The
+        newest fix in the range is always included, so "last fix" is exact.
+        Exports (GPX, CSV) pass a limit high enough to take the lot.
+        """
+        cols = ", ".join(self.FIX_COLUMNS)
+        with self._lock:
+            total, lo, hi = self._db.execute(
+                "SELECT COUNT(*), MIN(ts), MAX(ts) FROM gps_fixes WHERE host = ? AND ts >= ? AND ts < ?",
+                (host, start, end)).fetchone()
+            limit = max(int(limit), 2)
+            stride = 1 if total <= limit else -(-total // limit)
+            if stride == 1:
+                rows = self._db.execute(
+                    f"SELECT {cols} FROM gps_fixes WHERE host = ? AND ts >= ? AND ts < ? ORDER BY ts LIMIT ?",
+                    (host, start, end, limit)).fetchall()
+            else:
+                rows = self._db.execute(
+                    f"""SELECT {cols} FROM (
+                            SELECT {cols}, ROW_NUMBER() OVER (ORDER BY ts) AS n
+                            FROM gps_fixes WHERE host = ? AND ts >= ? AND ts < ?)
+                        WHERE n % ? = 1 OR ts = ? ORDER BY ts""",
+                    (host, start, end, stride, hi)).fetchall()
+        return {
+            "fixes": [dict(zip(self.FIX_COLUMNS, r)) for r in rows],
+            "total": total, "stride": stride, "first": lo, "last": hi,
+            "start": start, "end": end,
+        }
+
+    def phone_history(self, host: str, start: float, end: float, points: int = 240) -> dict:
+        """Battery percentage and temperature, and cellular signal, averaged per
+        bucket for the charts. The rows themselves are never averaged away."""
+        bucket = max((end - start) / max(points, 1), 1)
+        with self._lock:
+            battery = self._db.execute(
+                """SELECT CAST(ts / ? AS INTEGER) * ? AS t, AVG(percent), AVG(temp),
+                          MAX(CASE WHEN status IN ('CHARGING', 'FULL') THEN 1 ELSE 0 END)
+                   FROM battery_readings WHERE host = ? AND ts >= ? AND ts < ? GROUP BY 1 ORDER BY 1""",
+                (bucket, bucket, host, start, end)).fetchall()
+            signal = self._db.execute(
+                """SELECT CAST(ts / ? AS INTEGER) * ? AS t, AVG(dbm), AVG(level), AVG(sinr)
+                   FROM cellular_readings WHERE host = ? AND ts >= ? AND ts < ? GROUP BY 1 ORDER BY 1""",
+                (bucket, bucket, host, start, end)).fetchall()
+        return {
+            "bucket": bucket,
+            "battery": [{"t": t, "percent": pct, "temp": temp, "charging": bool(chg)}
+                        for t, pct, temp, chg in battery],
+            "signal": [{"t": t, "dbm": dbm, "level": lvl, "sinr": sinr} for t, dbm, lvl, sinr in signal],
+        }
+
+    def phone_summary(self, host: str | None = None) -> dict:
+        """Per host: its last GPS fix, battery and cellular reading, for the
+        overview cards and tiles. Comes from the tables, not the live sample, so
+        a backlog that arrives hours later moves "last fix" with it."""
+        where = " AND host = ?" if host else ""
+        args = (host,) if host else ()
+        out: dict[str, dict] = {}
+        with self._lock:
+            for ts, h, lat, lon, acc in self._db.execute(
+                    f"""SELECT MAX(ts), host, lat, lon, accuracy FROM gps_fixes
+                        WHERE 1 = 1{where} GROUP BY host""", args):
+                if ts is not None:
+                    out.setdefault(h, {})["fix"] = {"t": ts, "lat": lat, "lon": lon, "accuracy": acc}
+            for ts, h, pct, status, temp in self._db.execute(
+                    f"""SELECT MAX(ts), host, percent, status, temp FROM battery_readings
+                        WHERE 1 = 1{where} GROUP BY host""", args):
+                if ts is not None:
+                    out.setdefault(h, {})["battery"] = {"t": ts, "percent": pct, "status": status, "temp": temp}
+            for ts, h, dbm, level, kind in self._db.execute(
+                    f"""SELECT MAX(ts), host, dbm, level, type FROM cellular_readings
+                        WHERE 1 = 1{where} GROUP BY host""", args):
+                if ts is not None:
+                    out.setdefault(h, {})["cellular"] = {"t": ts, "dbm": dbm, "level": level, "type": kind}
+        return out
 
     def trends(self, hours: float = 1.0, points: int = 60) -> dict:
         """Recent CPU/memory/disk/storage/temperature for every host (overview sparklines)."""

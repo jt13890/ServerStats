@@ -20,6 +20,16 @@ settings:
   # Let agents join with the join key shown under "Add host" (no need to list
   # them below). Set to false to only allow the hosts listed here.
   enrollment: true
+  # Optional map tiles behind an Android host's GPS track. Left empty (the
+  # default) the track is drawn on a plain grid with a scale bar and the page
+  # loads nothing from outside this server. Setting it adds this one origin to
+  # the page's img-src - and every browser that opens the map then asks the
+  # tile host for the squares around the phone, which tells that host roughly
+  # where the phone is. Use your own tile server if that matters, check the
+  # provider's terms (OpenStreetMap's public tiles are not for heavy use), and
+  # set the attribution they ask for: it is shown on the map.
+  # map_tiles: https://tile.openstreetmap.org/{z}/{x}/{y}.png
+  # map_attribution: "(c) OpenStreetMap contributors"
 
 # Hosts that join with the join key don't need to be listed here.
 hosts:

@@ -91,7 +91,7 @@ def test_malformed_payload_is_normalized(client):
     }
     assert ingest(client, TOKEN_A, evil).status_code == 200
     h = client.get("/api/hosts/alpha", headers=USER).json()
-    assert h["cpu"] == {"count": 1, "percent": 0.0}
+    assert h["cpu"] == {"count": 1, "percent": 0.0, "online": None, "visible_percent": None}
     assert h["load"] == [0.0, 0.0, 0.0]
     assert h["memory"]["total"] == 0.0
     assert h["disks"] == [{"mount": "/", "device": "", "fs": "", "total": 0.0, "used": 0.0, "free": 0.0, "percent": 0.0}]
@@ -1419,7 +1419,9 @@ def test_backfill_fills_a_gap_without_touching_the_live_sample(client):
     snaps = store._db.execute("SELECT COUNT(*) FROM load_snapshots").fetchone()[0]
     reports = _slim_reports(6, time.time() - 600)
     r = _backfill(client, TOKEN_A, reports)
-    assert r.status_code == 200 and r.json() == {"ok": True, "host": "alpha", "stored": 6, "skipped": 0}
+    assert r.status_code == 200 and r.json() == {
+        "ok": True, "host": "alpha", "stored": 6, "skipped": 0, "rejected": 0,
+        "phone": {"fixes": 0, "battery": 0, "cellular": 0}}
     rows = _history_rows(client)
     assert len(rows) == 7 and [c for _, c in rows[:6]] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
     assert (store.state("alpha").received_at, store.state("alpha").data) == before  # still the live one
@@ -1736,8 +1738,8 @@ def test_backfill_shows_in_long_ranges_after_a_rollup(tmp_path):
     for s in range(24 * 3600, 30 * 3600, 900):
         d = normalize(sample(collected_at=t0 + s, interval=900.0, cpu={"count": 4, "percent": 90.0}), 0)
         gap.append(d)
-    stored, skipped = store.record_backfill("alpha", gap, now)
-    assert stored == len(gap) and skipped == 0
+    stored, skipped, phone = store.record_backfill("alpha", gap, now)
+    assert stored == len(gap) and skipped == 0 and not any(phone.values())
 
     def gap_rows(hours):
         rows = store.history("alpha", hours)["metrics"]
@@ -1746,6 +1748,308 @@ def test_backfill_shows_in_long_ranges_after_a_rollup(tmp_path):
         high, rows = gap_rows(hours)
         assert high, f"the backfilled gap is missing from the {hours}h chart"
     # re-sending changes nothing, and it stays consistent with a fresh roll-up
-    assert store.record_backfill("alpha", gap, now) == (0, len(gap))
+    assert store.record_backfill("alpha", gap, now)[:2] == (0, len(gap))
     store.rollup(now)
     assert gap_rows(72)[0]
+
+
+# -- Android hosts: phone readings, their own tables, and the exports ---------
+
+def _fix(i, t, **over):
+    """One GPS fix as an Android agent sends it."""
+    f = {"id": "fix-%d" % i, "t": t, "fix_time": t - 1.5, "lat": 52.0 + i * 1e-4, "lon": 4.9 + i * 1e-4,
+         "alt": 10.0 + i, "accuracy": 8.0, "vacc": 3.0, "bearing": 90.0, "speed": 1.5, "provider": "gps"}
+    f.update(over)
+    return f
+
+
+def phone_sample(t, n=3, first=0, **over):
+    """An Android report: the host stats Termux can read, plus n GPS fixes 5 s apart."""
+    data = sample(
+        collected_at=t, platform="android", interval=15.0,
+        os="Android 8.1.0 (API 27)",
+        cpu={"count": 4, "percent": None, "online": 4, "visible_percent": 2.5},
+        load=None,
+        disk_io={"read_rate": None, "write_rate": None, "util": None, "devices": []},
+        temps=[{"name": "tsens_tz_sensor0", "kind": "cpu", "temp": 38.0},
+               {"name": "battery", "kind": "battery", "temp": 29.0}],
+        cpu_clock={"moving": True, "cores": [{"id": i, "cur": 960000, "max": 1401000} for i in range(4)]},
+        android={"device": "SM-J320FN", "api": 27, "missing": ["cpu_percent", "loadavg", "disk_io"]},
+        # A report carries the fixes taken since the last one, so they end at t.
+        location={"fixes": [_fix(first + i, t - (n - 1 - i) * 5.0) for i in range(n)],
+                  "error": None, "throttled": False, "dropped": 0},
+        battery={"id": "bat-%d" % first, "t": t, "percent": 64.0, "status": "discharging",
+                 "plugged": "", "health": "good", "temp": 29.0, "current": -210000},
+        cellular={"id": "cell-%d" % first, "t": t, "type": "lte", "operator": "Vodafone",
+                  "network": "LTE", "dbm": -95.0, "level": 3.0, "rsrp": -95.0, "rsrq": -11.0,
+                  "sinr": 8.5, "cells": []},
+    )
+    data.update(over)
+    return data
+
+
+def _counts(store, host="alpha"):
+    q = lambda t: store._db.execute("SELECT COUNT(*) FROM %s WHERE host = ?" % t, (host,)).fetchone()[0]
+    return {t: q(t) for t in ("gps_fixes", "battery_readings", "cellular_readings")}
+
+
+def test_android_sections_are_normalized_and_bounded():
+    """Every new field is validated like the old ones: out-of-range readings are
+    dropped with a reason, not stored and not coerced to zero."""
+    from app.schema import normalize
+    issues = []
+    h = normalize(phone_sample(1000.0), 10, issues)
+    assert h["platform"] == "android" and issues == []
+    assert h["cpu"] == {"count": 4, "percent": None, "online": 4, "visible_percent": 2.5}
+    assert h["load"] is None  # no /proc/loadavg: empty, never a flat zero line
+    assert h["disk_io"]["util"] is None and h["disk_io"]["read_rate"] is None
+    assert h["android"] == {"device": "SM-J320FN", "api": 27,
+                            "missing": ["cpu_percent", "loadavg", "disk_io"], "notes": []}
+    assert h["cpu_clock"]["moving"] is True
+    assert [round(c["percent"], 2) for c in h["cpu_clock"]["cores"]] == [68.52] * 4
+    assert len(h["location"]["fixes"]) == 3 and h["location"]["fixes"][0]["provider"] == "gps"
+    assert h["battery"]["percent"] == 64.0 and h["cellular"]["dbm"] == -95.0
+
+    # a fix off the planet, one with no time, and one that isn't an object
+    issues = []
+    bad = normalize(phone_sample(1000.0, n=1, location={
+        "fixes": [_fix(0, 1000.0, lat=91.0), _fix(1, 1000.0, lon=-181.0), dict(_fix(2, 1000.0), t=None),
+                  "nope", _fix(3, 1000.0, accuracy=-5.0), _fix(4, 1000.0)],
+        "error": "x" * 500, "throttled": True, "dropped": 7}), 10, issues)
+    kept = bad["location"]["fixes"]
+    assert [f["id"] for f in kept] == ["fix-3", "fix-4"]   # only the ones with a usable position
+    assert kept[0]["accuracy"] is None                      # a negative accuracy is dropped, not kept
+    assert len(issues) == 4 and all(isinstance(i, str) for i in issues)
+    assert len(bad["location"]["error"]) == 300 and bad["location"]["throttled"] is True
+    assert bad["location"]["dropped"] == 7
+
+    # a battery with no percentage, and a cellular reading with nothing in it
+    issues = []
+    none = normalize(phone_sample(1000.0, battery={"percent": 140.0}, cellular={"cells": []}), 10, issues)
+    assert none["battery"] is None and none["cellular"] is None and len(issues) == 2
+
+    # LTE sends RSRP and no plain dBm: the chart's series is filled in from it
+    lte = normalize(phone_sample(1000.0, cellular={"id": "c1", "t": 1000.0, "rsrp": -102.0, "type": "lte"}), 10)
+    assert lte["cellular"]["dbm"] == -102.0
+
+    # the per-request caps hold
+    from app.schema import MAX_FIXES
+    issues = []
+    many = normalize(phone_sample(1000.0, location={"fixes": [_fix(i, 1000.0 + i) for i in range(MAX_FIXES + 50)]}),
+                     10, issues)
+    assert len(many["location"]["fixes"]) == MAX_FIXES and issues
+
+
+def test_android_readings_are_stored_once_per_record_id(client):
+    """A resend after a dropped reply must not store a fix twice."""
+    store = client.app.state.store
+    import time
+    t = time.time() - 60
+    assert ingest(client, TOKEN_A, phone_sample(t)).status_code == 200
+    assert _counts(store) == {"gps_fixes": 3, "battery_readings": 1, "cellular_readings": 1}
+    ingest(client, TOKEN_A, phone_sample(t))                     # the same report again
+    assert _counts(store) == {"gps_fixes": 3, "battery_readings": 1, "cellular_readings": 1}
+    ingest(client, TOKEN_A, phone_sample(t + 15, first=3))       # new ids: stored
+    assert _counts(store) == {"gps_fixes": 6, "battery_readings": 2, "cellular_readings": 2}
+    # another host's identical ids are its own rows
+    ingest(client, TOKEN_B, phone_sample(t))
+    assert _counts(store, "beta")["gps_fixes"] == 3
+
+
+def test_backfilled_gps_fixes_five_seconds_apart_are_all_kept(client):
+    """History rows closer together than half an interval are skipped; GPS fixes
+    must not be, or an outage loses almost the whole track."""
+    import time
+    store = client.app.state.store
+    now = time.time()
+    # 40 minutes of buffered reports, 15 s apart, each carrying 3 fixes 5 s apart
+    reports, n = [], 160
+    for i in range(n):
+        reports.append(phone_sample(now - 2400 + i * 15, first=i * 3))
+    r = _backfill(client, TOKEN_A, reports[:80])
+    assert r.status_code == 200 and r.json()["phone"] == {"fixes": 240, "battery": 80, "cellular": 80}
+    _backfill(client, TOKEN_A, reports[80:])
+    assert _counts(store)["gps_fixes"] == 3 * n
+    # and they are 5 s apart, in order, with the phone's own times untouched
+    rows = store._db.execute(
+        "SELECT ts, device_ts, fix_time FROM gps_fixes WHERE host = 'alpha' ORDER BY ts").fetchall()
+    gaps = [b[0] - a[0] for a, b in zip(rows, rows[1:])]
+    assert all(abs(g - 5.0) < 0.01 for g in gaps) and len(gaps) == 3 * n - 1
+    assert all(abs(fix_time - (device_ts - 1.5)) < 1e-6 for _, device_ts, fix_time in rows)
+    # sending the lot again stores nothing new
+    again = _backfill(client, TOKEN_A, reports).json()
+    assert again["phone"] == {"fixes": 0, "battery": 0, "cellular": 0}
+    assert _counts(store)["gps_fixes"] == 3 * n
+
+
+def test_backfill_keeps_the_device_clock_while_correcting_the_history(client):
+    """The history row moves onto the server's clock; what the phone said doesn't."""
+    import time
+    store = client.app.state.store
+    now = time.time()
+    skew = -1800.0  # the phone is half an hour behind
+    reports = [phone_sample(now + skew - 60 + i * 15, first=i * 3) for i in range(3)]
+    assert _backfill(client, TOKEN_A, reports, sent_at=now + skew).json()["phone"]["fixes"] == 9
+    ts, device_ts = store._db.execute(
+        "SELECT ts, device_ts FROM gps_fixes WHERE host = 'alpha' ORDER BY ts").fetchone()
+    # The oldest fix is 11.5 s before its report (10 s of fixes, 1.5 s to the receiver's own time).
+    assert abs(ts - (now - 60 - 11.5)) < 5         # corrected onto the server's clock
+    assert abs(device_ts - (now + skew - 60 - 10)) < 1  # raw, exactly as the phone sent it
+    assert abs((ts - device_ts) - -skew) < 5       # the shift is the clock difference, nothing else
+
+
+def test_phone_tables_survive_rollup_and_compact(tmp_path):
+    """GPS, battery and cellular are never averaged away: only Prune may delete them."""
+    import time
+    from app.schema import normalize
+    from app.store import Store
+    store = Store(tmp_path / "db.sqlite")
+    now = time.time()
+    # a week of reports, well past the 3-day raw window and the 5-minute tier
+    starts = [now - 7 * 86400 + i * 900 for i in range(200)]
+    for i, t in enumerate(starts):
+        store.record("alpha", normalize(phone_sample(t, first=i * 3), 10), now=t)
+    before = _counts(store)
+    assert before == {"gps_fixes": 600, "battery_readings": 200, "cellular_readings": 200}
+    store.rollup(now)
+    store.compact({"alpha"}, now)
+    assert _counts(store) == before
+    assert store._db.execute("SELECT COUNT(*) FROM history WHERE host = 'alpha'").fetchone()[0] < 200
+    # the oldest fix is still readable, a week later
+    track = store.track("alpha", now - 8 * 86400, now)
+    assert track["total"] == 600 and abs(track["first"] - starts[0]) < 20  # its oldest fix, 10 s before the report
+
+
+def test_prune_leaves_phone_readings_alone_unless_asked(tmp_path):
+    import time
+    from app.schema import normalize
+    from app.store import Store
+    store = Store(tmp_path / "db.sqlite")
+    now = time.time()
+    for i in range(20):
+        t = now - 400 * 86400 + i * 900
+        store.record("alpha", normalize(phone_sample(t, first=i * 3), 10), now=t)
+    store.record("alpha", normalize(phone_sample(now, first=999), 10), now=now)
+
+    pre = store.prune_preview(365)
+    assert pre["rows"] >= 20 and pre["phone"]["rows"] == 20 * 5  # 3 fixes + battery + cellular each
+    assert pre["phone"]["bytes"] > 0 and abs(pre["phone"]["oldest"] - (now - 400 * 86400)) < 20
+    assert set(pre["phone"]["tables"]) == {"gps_fixes", "battery_readings", "cellular_readings"}
+
+    kept = store.prune_older_than(365)
+    assert kept["phone"] is False and kept["phone_rows"] == 0
+    assert _counts(store) == {"gps_fixes": 63, "battery_readings": 21, "cellular_readings": 21}
+
+    gone = store.prune_older_than(365, phone=True)
+    assert gone["phone"] is True and gone["phone_rows"] == 100
+    assert _counts(store) == {"gps_fixes": 3, "battery_readings": 1, "cellular_readings": 1}  # today's stay
+
+
+def test_track_thins_evenly_and_always_keeps_the_newest_fix(client):
+    import time
+    store = client.app.state.store
+    now = time.time()
+    for i in range(40):
+        ingest(client, TOKEN_A, phone_sample(now - 600 + i * 15, first=i * 3))
+    full = client.get("/api/hosts/alpha/track?hours=1", headers=USER).json()
+    assert full["total"] == 120 and full["stride"] == 1 and len(full["fixes"]) == 120
+    thin = client.get("/api/hosts/alpha/track?hours=1&limit=20", headers=USER).json()
+    assert thin["total"] == 120 and thin["stride"] > 1 and 2 <= len(thin["fixes"]) <= 21
+    assert thin["fixes"][-1]["lat"] == full["fixes"][-1]["lat"]  # the latest position is never thinned away
+    assert thin["fixes"] == sorted(thin["fixes"], key=lambda f: f["ts"])
+    assert client.get("/api/hosts/alpha/track?hours=0", headers=USER).status_code == 400
+    assert client.get("/api/hosts/nope/track", headers=USER).status_code == 404
+    # a host that isn't a phone simply has no track
+    assert client.get("/api/hosts/beta/track", headers=USER).json()["total"] == 0
+
+
+def test_track_downloads_as_gpx_and_csv(client):
+    import time
+    from xml.dom.minidom import parseString
+    now = time.time()
+    ingest(client, TOKEN_A, phone_sample(now - 30, n=2))
+    ingest(client, TOKEN_A, phone_sample(now - 15, n=1, first=2,
+                                         location={"fixes": [_fix(2, now - 15, provider="fused,network",
+                                                                  alt=None, speed=None)]}))
+    gpx = client.get("/api/hosts/alpha/track.gpx?hours=1", headers=USER)
+    assert gpx.status_code == 200 and gpx.headers["content-type"].startswith("application/gpx+xml")
+    assert "attachment" in gpx.headers["content-disposition"] and ".gpx" in gpx.headers["content-disposition"]
+    doc = parseString(gpx.text)  # it has to be valid XML, declared namespace and all
+    pts = doc.getElementsByTagName("trkpt")
+    assert len(pts) == 3 and pts[0].getAttribute("lat").startswith("52.")
+    assert doc.getElementsByTagName("serverstats:accuracy")
+    assert len(doc.getElementsByTagName("ele")) == 2  # the fix with no altitude has none
+
+    csv = client.get("/api/hosts/alpha/track.csv?hours=1", headers=USER)
+    assert csv.status_code == 200 and csv.headers["content-type"].startswith("text/csv")
+    lines = csv.text.strip().split("\n")
+    assert len(lines) == 4 and lines[0].startswith("time,iso_time,device_fix_time,device_report_time,latitude")
+    cells = lines[1].split(",")
+    assert "e+" not in cells[0] and float(cells[0]) > 1e9       # full seconds, not 1.7e+09
+    assert lines[-1].endswith('"fused,network"')                # a comma in a value is quoted
+    assert client.get("/api/hosts/alpha/track.csv?start=5", headers=USER).status_code == 400   # start without end
+    assert client.get("/api/hosts/alpha/track.csv?start=200&end=100", headers=USER).status_code == 400
+
+
+def test_android_host_summary_carries_the_phone_bits(client):
+    import time
+    now = time.time()
+    ingest(client, TOKEN_A, phone_sample(now - 5))
+    ingest(client, TOKEN_B, sample())
+    h = client.get("/api/hosts/alpha", headers=USER).json()
+    assert h["platform"] == "android" and h["android"]["device"] == "SM-J320FN"
+    assert h["phone"]["fix"]["lat"] and h["phone"]["battery"]["percent"] == 64.0
+    assert h["phone"]["cellular"]["dbm"] == -95.0
+    assert h["location"] == {"error": None, "throttled": False, "dropped": 0}  # not the fixes themselves
+    assert "fixes" not in h["location"]
+    # the overview list carries them too, so a card can show battery, signal and last fix
+    listed = {x["name"]: x for x in client.get("/api/hosts", headers=USER).json()}
+    assert listed["alpha"]["phone"]["battery"]["percent"] == 64.0
+    assert listed["beta"].get("phone") is None
+    # a host that isn't a phone looks exactly as before
+    b = client.get("/api/hosts/beta", headers=USER).json()
+    assert b["platform"] == "linux" and b.get("phone") is None and b.get("android") is None
+
+
+def test_map_tiles_are_off_until_configured_and_then_named_in_the_csp(tmp_path, monkeypatch):
+    """Tiles are the one thing the page may load from elsewhere. With none
+    configured the policy is unchanged; with one, only that origin is added."""
+    from app import config
+    from app.config import _tile_url, tile_origin
+
+    assert _tile_url("") == "" and _tile_url(None) == ""
+    good = "https://tile.example.com/{z}/{x}/{y}.png"
+    assert _tile_url(good) == good and tile_origin(good) == "https://tile.example.com"
+    assert tile_origin(_tile_url("https://{s}.tiles.example.com/{z}/{x}/{y}.png")) == "https://*.tiles.example.com"
+    assert tile_origin(_tile_url("http://10.0.0.2:8080/t/{z}/{x}/{y}.png")) == "http://10.0.0.2:8080"
+    # anything that could widen the policy, or isn't a tile URL, is refused
+    for bad in ('https://evil.example/{z}/{x}/{y}.png" ; script-src *', "javascript:alert(1)//{z}{x}{y}",
+                "https://tile.example.com/{z}/{x}.png", "tile.example.com/{z}/{x}/{y}.png",
+                "https://tile.example.com/{z}/{x}/{y} .png", "https://a'b/{z}/{x}/{y}.png"):
+        assert _tile_url(bad) == "", bad
+
+    def client_for(extra):
+        # the standard test config, with the map settings folded into its own
+        # settings block (two `settings:` keys would just shadow each other)
+        cfg_file = tmp_path / ("config%d.yaml" % len(extra))
+        cfg_file.write_text(CONFIG.replace("settings:\n", "settings:\n" + extra, 1))
+        monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(config.load, "__defaults__", (cfg_file,))
+        from app.main import app
+        return TestClient(app)
+
+    plain = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; " \
+            "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    with client_for("") as c:
+        r = c.get("/", headers=USER)
+        assert r.headers["content-security-policy"] == plain
+        assert c.get("/api/meta", headers=USER).json()["map_tiles"] == ""
+    with client_for("  map_tiles: %s\n  map_attribution: Example\n" % good) as c:
+        csp = c.get("/", headers=USER).headers["content-security-policy"]
+        assert csp == plain.replace("data:;", "data: https://tile.example.com;")
+        meta = c.get("/api/meta", headers=USER).json()
+        assert meta["map_tiles"] == good and meta["map_attribution"] == "Example"
+    # a URL that doesn't pass the check leaves the page exactly as it was
+    with client_for("  map_tiles: nonsense\n") as c:
+        assert c.get("/", headers=USER).headers["content-security-policy"] == plain
+        assert c.get("/api/meta", headers=USER).json()["map_tiles"] == ""

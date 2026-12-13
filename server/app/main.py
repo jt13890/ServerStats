@@ -21,16 +21,22 @@ from .notify import Notifier
 from .pingmon import Item, PingMonitor
 from .schema import normalize, normalize_scan
 from .ssh_poller import AGENT_SCRIPT, SSHPoller, load_or_create_key
-from .store import Store
+from .store import MAX_CLOCK_OFFSET, Store, clock_offset
 
-VERSION = "1.13.1"
+VERSION = "1.14.0"
 STATIC = Path(__file__).parent / "static"
 INSTALL_SH = AGENT_SCRIPT.parent / "install.sh"
 INSTALL_PS1 = AGENT_SCRIPT.parent / "install.ps1"
+INSTALL_TERMUX = AGENT_SCRIPT.parent / "install-termux.sh"
 MAX_INGEST_BYTES = 4 * 1024 * 1024
 # Reports an agent may send in one go after the server was away (also announced to agents).
 MAX_BACKFILL = 500
-MAX_CLOCK_OFFSET = 86400  # ignore a clock difference bigger than this
+# Invalid readings a single report may be told off for in the log, so a broken
+# agent can't fill the log with one line per GPS fix.
+MAX_LOGGED_ISSUES = 5
+# The biggest GPS track a /track request may return (a map can't draw more; the
+# exports ask for this many and say so if a range holds even more).
+MAX_TRACK_FIXES = 100000
 
 # The agent this server hands out: agents update to it when you ask them to.
 _agent_code = AGENT_SCRIPT.read_bytes()
@@ -92,6 +98,7 @@ PUBLIC_PATHS = frozenset({
     "/api/agent/serverstats_agent.py",
     "/api/agent/install.sh",
     "/api/agent/install.ps1",
+    "/api/agent/install-termux.sh",
     "/healthz",
 })
 
@@ -187,9 +194,15 @@ async def auth_and_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "same-origin"
+    # The one thing the page may load from elsewhere, and only when the operator
+    # has configured it: map tiles behind an Android host's GPS track. The origin
+    # is named here explicitly, nothing else is widened, and with no tiles
+    # configured the policy is exactly what it always was.
+    tiles = cfg.tile_origin(settings.map_tiles)
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+        "default-src 'self'; img-src 'self' data:%s; style-src 'self'; script-src 'self'; "
         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        % ((" " + tiles) if tiles else "")
     )
     return response
 
@@ -223,13 +236,21 @@ def _ping_target(host: cfg.Host, st) -> tuple[str | None, bool]:
     return (name, False) if isinstance(name, str) and name else (None, False)
 
 
-def _summary(request: Request, host: cfg.Host, with_processes: bool = False) -> dict:
+def _summary(request: Request, host: cfg.Host, with_processes: bool = False, phone: dict | None = None) -> dict:
     conf = request.app.state.conf
     st = request.app.state.store.state(host.name)
     now = time.time()
     data = st.data or {}
     # Per-process and per-container data is only sent for the host detail view.
-    out = {k: v for k, v in data.items() if k not in ("processes", "docker")}
+    # The GPS fixes in the report go the same way: the map reads them from
+    # /track, where the whole stored track is, not just the last few seconds'.
+    out = {k: v for k, v in data.items() if k not in ("processes", "docker", "location")}
+    loc = data.get("location") or {}
+    if data.get("platform") == "android":
+        out["location"] = {k: loc.get(k) for k in ("error", "throttled", "dropped")}
+        # Last fix, battery and signal come from the tables, so a backlog that
+        # lands hours later moves them; the live report alone wouldn't.
+        out["phone"] = phone if phone is not None else request.app.state.store.phone_summary(host.name).get(host.name, {})
     out.update(
         name=host.name,
         mode=host.mode,
@@ -275,12 +296,17 @@ async def meta(request: Request):
         "prune_options": [{"days": d, "label": label} for d, label in PRUNE_OPTIONS.items()],
         "agent_version": AGENT_VERSION,
         "join_key": request.app.state.join_key,
+        # Empty unless the operator configured tiles (see settings.map_tiles).
+        "map_tiles": settings.map_tiles,
+        "map_attribution": settings.map_attribution,
     }
 
 
 @app.get("/api/hosts")
 async def list_hosts(request: Request):
-    return [_summary(request, h) for h in all_hosts(request.app)]
+    # One query for every phone, rather than three per host in the loop.
+    phones = request.app.state.store.phone_summary()
+    return [_summary(request, h, phone=phones.get(h.name, {})) for h in all_hosts(request.app)]
 
 
 @app.get("/api/hosts/{name}")
@@ -298,6 +324,126 @@ async def get_history(request: Request, name: str, hours: float = 1.0,
     if start is not None and not (60 <= end - start <= 100 * 365 * 86400):
         raise HTTPException(400, "end must be between a minute and 100 years after start")
     return request.app.state.store.history(host.name, hours, start=start, end=end)
+
+
+# -- Android hosts: the GPS track, and the phone's own history ----------------
+#
+# GPS fixes, battery and cellular readings are never averaged into the history
+# tiers, so they have their own endpoints. The track can be downloaded as GPX
+# (for a mapping tool) or CSV (for a spreadsheet) over any range.
+
+def _range(request: Request, hours: float, start: float | None, end: float | None) -> tuple[float, float]:
+    """[start, end) from an explicit window or the last `hours`."""
+    if (start is None) != (end is None):
+        raise HTTPException(400, "give both start and end, or neither")
+    if start is not None:
+        if not 1 <= end - start <= 100 * 365 * 86400:
+            raise HTTPException(400, "end must be between a second and 100 years after start")
+        return start, end
+    if not 0 < hours <= 100 * 365 * 24:
+        raise HTTPException(400, "hours must be positive")
+    now = time.time() + 1
+    return now - hours * 3600, now
+
+
+def _track(request: Request, name: str, hours: float, start, end, limit: int) -> tuple[cfg.Host, dict]:
+    host = _host_or_404(request, name)
+    t0, t1 = _range(request, hours, start, end)
+    return host, request.app.state.store.track(host.name, t0, t1, limit)
+
+
+@app.get("/api/hosts/{name}/track")
+async def get_track(request: Request, name: str, hours: float = 24.0, start: float | None = None,
+                    end: float | None = None, limit: int = 5000):
+    """The GPS track over a range: every fix, evenly thinned if the range holds
+    more than `limit` of them (`total` and `stride` say by how much)."""
+    return _track(request, name, hours, start, end, min(max(limit, 2), MAX_TRACK_FIXES))[1]
+
+
+@app.get("/api/hosts/{name}/phone-history")
+async def get_phone_history(request: Request, name: str, hours: float = 24.0,
+                            start: float | None = None, end: float | None = None):
+    """Battery percentage and temperature, and cellular signal, for the charts."""
+    host = _host_or_404(request, name)
+    t0, t1 = _range(request, hours, start, end)
+    return request.app.state.store.phone_history(host.name, t0, t1)
+
+
+def _gpx_text(name: str, track: dict) -> str:
+    """The track as GPX 1.1. Times are on the server's clock (the phone's is
+    corrected against it); the fix's own time and accuracy ride along as
+    extensions so nothing measured is dropped on the way out."""
+    esc = lambda v: str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % round(t % 1 * 1000)
+    out = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<gpx version="1.1" creator="ServerStats %s" xmlns="http://www.topografix.com/GPX/1/1"'
+           ' xmlns:serverstats="https://github.com/jt13890/serverstats/gpx/1">' % esc(VERSION),
+           "  <metadata><name>%s</name><time>%s</time></metadata>" % (esc(name), iso(time.time())),
+           "  <trk><name>%s</name><trkseg>" % esc(name)]
+    for f in track["fixes"]:
+        out.append('    <trkpt lat="%.7f" lon="%.7f">' % (f["lat"], f["lon"]))
+        if f["alt"] is not None:
+            out.append("      <ele>%.2f</ele>" % f["alt"])
+        out.append("      <time>%s</time>" % iso(f["ts"]))
+        if f["accuracy"] is not None:
+            # No GPX element means "metres of horizontal accuracy"; hdop is the
+            # closest standard field readers understand, so send both.
+            out.append("      <hdop>%.1f</hdop>" % f["accuracy"])
+        extra = [("accuracy", f["accuracy"]), ("vertical_accuracy", f["vacc"]), ("bearing", f["bearing"]),
+                 ("speed", f["speed"]), ("provider", f["provider"]), ("device_time", f["fix_time"])]
+        extra = [(k, v) for k, v in extra if v not in (None, "")]
+        if extra:
+            out.append("      <extensions>" + "".join(
+                "<serverstats:%s>%s</serverstats:%s>" % (k, esc(v), k) for k, v in extra) + "</extensions>")
+        out.append("    </trkpt>")
+    out += ["  </trkseg></trk>", "</gpx>", ""]
+    return "\n".join(out)
+
+
+def _csv_text(track: dict) -> str:
+    """The track as CSV: the corrected time, and beside it the times the phone
+    itself gave, so the file says both what we believe and what it reported."""
+    def cell(v):
+        if v is None:
+            return ""
+        if isinstance(v, (int, float)):
+            return "%.10g" % v
+        text = str(v)
+        return '"%s"' % text.replace('"', '""') if any(c in text for c in ',"\n\r') else text
+
+    secs = lambda t: "" if t is None else "%.3f" % t
+    rows = ["time,iso_time,device_fix_time,device_report_time,latitude,longitude,altitude_m,"
+            "accuracy_m,vertical_accuracy_m,bearing_deg,speed_mps,provider"]
+    for f in track["fixes"]:
+        rows.append(",".join([secs(f["ts"]), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(f["ts"])),
+                              secs(f["fix_time"]), secs(f["device_ts"]),
+                              "%.7f" % f["lat"], "%.7f" % f["lon"]]
+                             + [cell(f[k]) for k in ("alt", "accuracy", "vacc", "bearing", "speed", "provider")]))
+    return "\n".join(rows) + "\n"
+
+
+def _download_name(name: str, track: dict, ext: str) -> str:
+    stamp = time.strftime("%Y%m%d-%H%M", time.gmtime(track["first"] or time.time()))
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", name)[:64]
+    return "%s-track-%s.%s" % (safe, stamp, ext)
+
+
+@app.get("/api/hosts/{name}/track.gpx")
+async def get_track_gpx(request: Request, name: str, hours: float = 24.0,
+                        start: float | None = None, end: float | None = None):
+    host, track = _track(request, name, hours, start, end, MAX_TRACK_FIXES)
+    return PlainTextResponse(
+        _gpx_text(host.name, track), media_type="application/gpx+xml",
+        headers={"Content-Disposition": 'attachment; filename="%s"' % _download_name(host.name, track, "gpx")})
+
+
+@app.get("/api/hosts/{name}/track.csv")
+async def get_track_csv(request: Request, name: str, hours: float = 24.0,
+                        start: float | None = None, end: float | None = None):
+    host, track = _track(request, name, hours, start, end, MAX_TRACK_FIXES)
+    return PlainTextResponse(
+        _csv_text(track), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="%s"' % _download_name(host.name, track, "csv")})
 
 
 @app.get("/api/hosts/{name}/load")
@@ -560,14 +706,19 @@ def _prune_args(request: Request, days, host) -> tuple[int, str | None]:
 
 @app.get("/api/prune")
 async def prune_preview(request: Request, days: int, host: str | None = None):
-    """How much history a prune would delete."""
+    """How much history a prune would delete, with the phone readings counted
+    separately: they're only deleted when the prune asks for them."""
     days, host = _prune_args(request, days, host)
     return request.app.state.store.prune_preview(days, host)
 
 
 @app.post("/api/prune")
 async def prune(request: Request):
-    """Delete history older than one of PRUNE_OPTIONS, for all hosts or one."""
+    """Delete history older than one of PRUNE_OPTIONS, for all hosts or one.
+
+    GPS fixes, battery and cellular readings stay unless `phone` is true: they
+    are never rolled up, so this is the only thing that can lose them.
+    """
     _require_action_header(request)
     try:
         body = await request.json()
@@ -576,10 +727,15 @@ async def prune(request: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "expected a JSON object")
     days, host = _prune_args(request, body.get("days"), body.get("host"))
-    result = await asyncio.to_thread(request.app.state.store.prune_older_than, days, host)
+    phone = body.get("phone", False)
+    if not isinstance(phone, bool):
+        raise HTTPException(400, 'phone must be true or false')
+    result = await asyncio.to_thread(request.app.state.store.prune_older_than, days, host, phone)
     request.app.state.load_cache = None  # the load scores may have lost data
-    log.info("pruned history older than %s%s: %d rows, %d bytes freed", PRUNE_OPTIONS[days],
-             f" for {host}" if host else "", result["rows"], result["freed"])
+    log.info("pruned history older than %s%s: %d rows%s, %d bytes freed", PRUNE_OPTIONS[days],
+             f" for {host}" if host else "", result["rows"],
+             f" ({result['phone_rows']} GPS/battery/cellular)" if phone else " (phone readings kept)",
+             result["freed"])
     return result
 
 
@@ -621,27 +777,47 @@ async def rename_host(request: Request, name: str):
     return {"ok": True, "name": new}
 
 
+def _log_issues(host: str, what: str, issues: list) -> None:
+    """Say what a host sent that we wouldn't store, without letting it fill the log."""
+    if not issues:
+        return
+    log.warning("%s: %d invalid reading(s) in %s, not stored: %s%s", host, len(issues), what,
+                "; ".join(issues[:MAX_LOGGED_ISSUES]),
+                " (and %d more)" % (len(issues) - MAX_LOGGED_ISSUES) if len(issues) > MAX_LOGGED_ISSUES else "")
+
+
 def _ingest_backfill(request: Request, host: cfg.Host, data: dict) -> dict:
-    """Reports an agent kept while the server was unreachable: history only."""
+    """Reports an agent kept while the server was unreachable.
+
+    History fills in the charts' gap; the phone sections (GPS, battery,
+    cellular) are stored by their own record IDs, so a resend after a lost
+    reply never doubles a fix. Readings that don't pass validation are dropped
+    with a reason in the log, but the batch is still acknowledged: a report the
+    server will never accept must not sit at the head of the agent's backlog
+    forever, blocking everything behind it.
+    """
     items = data["backfill"]
     if not isinstance(items, list) or len(items) > MAX_BACKFILL:
         raise HTTPException(400, "backfill must be a list of at most %d reports" % MAX_BACKFILL)
     now = time.time()
-    sent_at = data.get("sent_at")
-    offset = 0.0
-    if isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool) and abs(now - sent_at) < MAX_CLOCK_OFFSET:
-        offset = now - sent_at  # the agent's clock is off by this much: shift its timestamps to ours
-    samples = []
+    # The agent's clock is off by this much: history goes in at the corrected
+    # time, while each reading keeps the time the device itself gave it.
+    offset = clock_offset(now, data.get("sent_at") if isinstance(data.get("sent_at"), (int, float))
+                          and not isinstance(data.get("sent_at"), bool) else None)
+    samples, issues = [], []
     for item in items:
         if not isinstance(item, dict):
+            issues.append("a buffered report wasn't an object")
             continue
-        s = normalize(item, 0)
-        if s["collected_at"] is not None:
-            s["collected_at"] += offset
-        samples.append(s)
-    stored, skipped = request.app.state.store.record_backfill(host.name, samples, now)
+        samples.append(normalize(item, 0, issues))
+    stored, skipped, phone = request.app.state.store.record_backfill(host.name, samples, now, ts_offset=offset)
     skipped += len(items) - len(samples)
-    return {"ok": True, "host": host.name, "stored": stored, "skipped": skipped}
+    _log_issues(host.name, "buffered reports", issues)
+    if any(phone.values()):
+        log.info("%s: backfilled %d GPS fix(es), %d battery and %d cellular reading(s)",
+                 host.name, phone["fixes"], phone["battery"], phone["cellular"])
+    return {"ok": True, "host": host.name, "stored": stored, "skipped": skipped,
+            "phone": phone, "rejected": len(issues)}
 
 
 def _scan_id(v) -> int:
@@ -713,9 +889,13 @@ async def ingest(request: Request):
         return _ingest_scan_progress(request, host, data["scan_progress"])
     if "scan_result" in data:
         return _ingest_scan_result(request, host, data["scan_result"])
-    sample = normalize(data, request.app.state.conf.settings.max_procs)
+    issues: list = []
+    sample = normalize(data, request.app.state.conf.settings.max_procs, issues)
     request.app.state.store.record(host.name, sample)
+    _log_issues(host.name, "its report", issues)
     reply = {"ok": True, "host": host.name, "backfill": MAX_BACKFILL}  # tells agents they may buffer
+    if issues:
+        reply["rejected"] = len(issues)
     settings = {}
     for key, pref in (("docker", request.app.state.store.docker_pref(host.name)),
                       ("gpu", request.app.state.store.gpu_pref(host.name))):
@@ -752,6 +932,11 @@ async def agent_installer():
 @app.get("/api/agent/install.ps1")
 async def agent_installer_windows():
     return FileResponse(INSTALL_PS1, media_type="text/plain; charset=utf-8", filename="install.ps1")
+
+
+@app.get("/api/agent/install-termux.sh")
+async def agent_installer_termux():
+    return FileResponse(INSTALL_TERMUX, media_type="text/x-shellscript", filename="install-termux.sh")
 
 
 @app.get("/healthz")

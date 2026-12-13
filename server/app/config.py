@@ -56,6 +56,16 @@ settings:
   ssh_interval: 15
   # Report at most this many processes per host (busiest first).
   max_procs: 500
+  # Optional map tiles behind an Android host's GPS track. Left empty, the track
+  # is drawn on a plain grid with a scale bar and the page loads nothing from
+  # outside this server. Set it and the tile host is added to the page's
+  # img-src, and each browser that opens the map asks that host for the tiles
+  # around the phone - which tells it, and anything between, roughly where the
+  # phone is. Use your own tile server if that matters. Check the tile provider's
+  # terms (OpenStreetMap's public tiles are not for heavy use) and set the
+  # attribution they ask for; it is shown under the map.
+  # map_tiles: https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png
+  # map_attribution: "(c) OpenStreetMap contributors"
 
 # Chat notifications. Create an incoming webhook in Rocket.Chat (Administration
 # > Integrations > New > Incoming) and paste its URL here, or put it in .env as
@@ -101,6 +111,37 @@ def _write_default(path: Path) -> None:
     except OSError as e:
         log.warning("no config at %s and couldn't write one (%s); using defaults", path, e)
 
+TILE_RE = re.compile(r"^https?://[A-Za-z0-9.\-]+(:\d+)?(/[^\s\"'<>]*)?$")
+
+
+def _tile_url(raw) -> str:
+    """A tile template, or "" if there isn't a usable one.
+
+    It has to be a plain http(s) URL with {z}/{x}/{y} in it and nothing that
+    could break out of the img-src we build from it: the origin goes into the
+    page's Content-Security-Policy, so a malformed one would widen it.
+    """
+    url = str(raw or "").strip()
+    if not url:
+        return ""
+    probe = url.replace("{z}", "0").replace("{x}", "0").replace("{y}", "0").replace("{s}", "a")
+    if not all(t in url for t in ("{z}", "{x}", "{y}")) or not TILE_RE.match(probe):
+        log.warning("settings.map_tiles is not a usable tile URL (needs http(s) and {z}/{x}/{y}): %r; "
+                    "drawing the track without tiles", url)
+        return ""
+    return url[:300]
+
+
+def tile_origin(url: str) -> str:
+    """The scheme://host[:port] a tile URL loads from, for the img-src list."""
+    if not url:
+        return ""
+    rest = url.split("://", 1)[1] if "://" in url else url
+    scheme = url.split("://", 1)[0] if "://" in url else "https"
+    host = rest.split("/", 1)[0].replace("{s}", "*")
+    return "%s://%s" % (scheme, host)
+
+
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -136,6 +177,12 @@ class Settings:
     auth_header: str = "X-authentik-username"
     require_auth_header: bool = True
     enrollment: bool = True  # let agents join with the join key
+    # Map tiles behind an Android host's GPS track. Empty (the default) draws the
+    # track on a plain grid and the page fetches nothing from outside this server.
+    # Setting it adds the tile host to the page's img-src, and every map a browser
+    # draws tells that host roughly where the phone is. See map_tiles_url().
+    map_tiles: str = ""
+    map_attribution: str = ""
 
 
 @dataclass
@@ -230,6 +277,8 @@ def load(path: Path | None = None) -> Config:
         auth_header=str(s.get("auth_header", "X-authentik-username")),
         require_auth_header=bool(s.get("require_auth_header", True)),
         enrollment=bool(s.get("enrollment", True)),
+        map_tiles=_tile_url(s.get("map_tiles")),
+        map_attribution=str(s.get("map_attribution", ""))[:200],
     )
     # .env can switch the SSO check off for a LAN test without editing this file.
     env_require = _env_bool("SERVERSTATS_REQUIRE_AUTH_HEADER")
