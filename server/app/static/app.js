@@ -906,6 +906,21 @@ function renderDetail(name) {
   }));
   markTrackRange();
 
+  // Map or plain grid. The track is already loaded either way, so this only
+  // redraws: no fetch, and with "Plain" nothing is asked of the tile host.
+  const viewBtns = [...document.querySelectorAll('#gps-view button')];
+  const markTrackView = () => {
+    $('#gps-view').hidden = !tilesConfigured();
+    viewBtns.forEach((b) => b.setAttribute('aria-checked', String((b.dataset.tiles === '1') === wantTiles)));
+  };
+  viewBtns.forEach((b) => b.addEventListener('click', () => {
+    wantTiles = b.dataset.tiles === '1';
+    savePref('mapTiles', wantTiles);
+    markTrackView();
+    drawPhone();
+  }));
+  markTrackView();
+
   async function loadTrack() {
     if (!isPhone(host)) return;
     const seq = ++trackSeq;
@@ -926,6 +941,7 @@ function renderDetail(name) {
     card.hidden = !isPhone(host);
     if (card.hidden) return;
     markTrackRange();
+    markTrackView();
     const phone = host.phone || {};
     const loc = host.location || {};
     const fix = phone.fix;
@@ -974,14 +990,18 @@ function renderDetail(name) {
       notes.push(`All ${fmtNum(track.total)} fixes in this range.`);
     }
     if (loc.dropped) notes.push(`${fmtNum(loc.dropped)} fix(es) were dropped before they could be sent.`);
+    // Worth saying plainly: with tiles on, opening this page asks the tile host
+    // for the squares around the phone, so it learns roughly where it is.
     notes.push(tileTemplate()
-      // Worth saying plainly: with tiles on, opening this page asks the tile
-      // host for the squares around the phone, so it learns roughly where it is.
       ? 'Map tiles come from the server configured in settings.map_tiles, so opening this page tells that '
-        + 'tile host roughly where the phone is. Download the range as GPX for a mapping tool, or CSV for '
-        + 'a spreadsheet.'
-      : 'Drawn without map tiles, so nothing is fetched from outside this server: the grid and scale bar '
-        + 'are in metres. Download the range as GPX for a mapping tool, or CSV for a spreadsheet.');
+        + 'tile host roughly where the phone is; Plain draws the track on a grid instead and asks it for '
+        + 'nothing.'
+      : (tilesConfigured()
+        ? 'Drawn on a plain grid in metres: nothing is fetched from outside this server. Map adds the '
+          + 'configured map tiles, which tells that tile host roughly where the phone is.'
+        : 'Drawn without map tiles, so nothing is fetched from outside this server: the grid and scale bar '
+          + 'are in metres.'));
+    notes.push('Download the range as GPX for a mapping tool, or CSV for a spreadsheet.');
     $('#gps-note').textContent = notes.join(' ');
   }
 
@@ -1806,7 +1826,13 @@ function gridStep(metres) {
 // to the page's img-src. With tiles the map switches to Web Mercator, the
 // projection the tiles themselves are drawn in, so the two line up.
 const TILE = 256;
-const tileTemplate = () => (state.meta && state.meta.map_tiles) || '';
+// Whether the operator configured tiles at all, and whether this browser wants
+// them: the toggle on an Android host's Location card only appears when they
+// are configured, and "Plain" is how you look at the track without telling the
+// tile host where the phone is.
+const tilesConfigured = () => !!(state.meta && state.meta.map_tiles);
+let wantTiles = loadPref('mapTiles', true);
+const tileTemplate = () => (wantTiles && tilesConfigured() ? state.meta.map_tiles : '');
 const MAX_TILES = 80;          // a screenful; never a whole continent of requests
 const MAX_ZOOM = 19;
 

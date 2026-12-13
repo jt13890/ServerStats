@@ -201,9 +201,13 @@ settings:
   map_attribution: "© OpenStreetMap contributors"
 ```
 
-That adds **only** that origin to the page's `img-src`; nothing else about the Content-Security-Policy
-changes, and a URL that isn't a plain `http(s)` template with `{z}/{x}/{y}` in it is refused and
-logged. Think about it before you turn it on: every browser that opens the map asks the tile host for
+With tiles configured, the Location card gains a **Map | Plain** switch (remembered in your browser,
+and **Plain** asks the tile host for nothing at all, including on a fresh page load). With none
+configured the switch isn't there, because there is nothing to switch to.
+
+Setting `map_tiles` adds **only** that origin to the page's `img-src`; nothing else about the
+Content-Security-Policy changes, and a URL that isn't a plain `http(s)` template with `{z}/{x}/{y}`
+in it is refused and logged. Think about it before you turn it on: every browser that opens the map asks the tile host for
 the squares around the phone, so that host - and anything between - learns roughly where the phone is.
 Your own tile server avoids that. Check the provider's terms, too: OpenStreetMap's public tiles are
 not for heavy use.
