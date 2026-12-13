@@ -116,7 +116,7 @@
           <figcaption>Network</figcaption>
           <div class="chart" id="chart-net"></div>
         </figure>
-        <figure class="card chart-card">
+        <figure class="card chart-card" id="chart-load-card">
           <figcaption>Load average</figcaption>
           <div class="chart" id="chart-load"></div>
         </figure>
@@ -131,6 +131,14 @@
         <figure class="card chart-card" id="chart-gpu-card" hidden>
           <figcaption>GPU</figcaption>
           <div class="chart" id="chart-gpu"></div>
+        </figure>
+        <figure class="card chart-card" id="chart-battery-card" hidden>
+          <figcaption>Battery</figcaption>
+          <div class="chart" id="chart-battery"></div>
+        </figure>
+        <figure class="card chart-card" id="chart-signal-card" hidden>
+          <figcaption>Cellular signal</figcaption>
+          <div class="chart" id="chart-signal"></div>
         </figure>
       </div>
 
@@ -157,6 +165,41 @@
         <div class="table-wrap">
           <table class="table" id="storage-table">
             <thead><tr><th>Mount</th><th>Device</th><th>Type</th><th class="num">Used</th><th class="num">Free</th><th class="num">Size</th><th class="meter-col">Usage</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="android-card" hidden>
+        <div class="proc-head">
+          <h2>Location <span id="gps-count" class="muted"></span></h2>
+          <span class="spacer"></span>
+          <div class="seg" role="radiogroup" aria-label="Track range" id="gps-range">
+            <button type="button" role="radio" data-hours="0.5" aria-label="30 minutes">30m</button>
+            <button type="button" role="radio" data-hours="3" aria-label="3 hours">3h</button>
+            <button type="button" role="radio" data-hours="24" aria-label="24 hours">24h</button>
+            <button type="button" role="radio" data-hours="168" aria-label="7 days">7d</button>
+            <button type="button" role="radio" data-hours="720" aria-label="30 days">30d</button>
+          </div>
+          <a id="gps-gpx" class="btn btn-quiet" download>Download GPX</a>
+          <a id="gps-csv" class="btn btn-quiet" download>Download CSV</a>
+        </div>
+        <p id="gps-state" class="docker-state" hidden></p>
+        <div id="gps-tiles" class="tiles"></div>
+        <div class="map" id="gps-map"></div>
+        <p id="gps-note" class="muted docker-note"></p>
+      </div>
+
+      <div class="card" id="clock-card" hidden>
+        <div class="proc-head">
+          <h2>CPU clock <span id="clock-count" class="muted"></span></h2>
+        </div>
+        <p class="muted docker-note">How fast each core is running right now, as a share of its maximum. This is
+          what the governor is doing, not how busy the CPU is: Android won't let the agent read
+          <code>/proc/stat</code>, so there is no real CPU utilisation for this host.</p>
+        <div class="table-wrap">
+          <table class="table" id="clock-table">
+            <thead><tr><th>Core</th><th class="num">Now</th><th class="num">Maximum</th><th class="meter-col">Of maximum</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
@@ -294,6 +337,7 @@
     </div>
     <div class="seg" role="tablist">
       <button type="button" role="tab" data-tab="agent" aria-selected="true">Agent (recommended)</button>
+      <button type="button" role="tab" data-tab="android" aria-selected="false">Android</button>
       <button type="button" role="tab" data-tab="ssh" aria-selected="false">SSH</button>
     </div>
 
@@ -322,6 +366,24 @@
       </div>
     </div>
 
+    <div data-panel="android" hidden>
+      <p>An Android phone reports like any other host, plus where it is, how full its battery is, how warm it is
+        and how good its signal is. It runs in Termux, needs no
+        root, and keeps 48 hours of readings - the GPS track included - while it has no signal.</p>
+      <p><strong>On the phone, first:</strong> install the <b>Termux</b> and <b>Termux:API</b> apps from the same
+        source (both from F-Droid, or both from Google Play - apps from different sources can't talk to each other),
+        open Termux:API once, then in Termux run:</p>
+      <pre class="code">pkg install termux-api python termux-services</pre>
+      <p>Close Termux completely and reopen it (that starts <code>runsv</code>), then:</p>
+      <label class="field">Name on the dashboard <span class="muted">(optional, defaults to the phone's hostname)</span>
+        <input id="termux-name" class="input" placeholder="hostname" spellcheck="false"></label>
+      <pre id="termux-install" class="code"></pre>
+      <p class="muted">The installer checks what's missing and says so rather than installing apps itself. When it's
+        done it prints three <code>adb</code> commands to run once from a computer: Android throttles a background
+        app's location to one fix every 10 minutes, and puts the agent to sleep in Doze, until you allow otherwise.
+        Remote updates are off on Android; to update, run the installer again.</p>
+    </div>
+
     <div data-panel="ssh" hidden>
       <p>ServerStats connects over SSH. The host's key entry is locked to the collector with a forced command, so the key can't run anything else, even if someone stole it from this server.</p>
       <label class="field">Host name <input id="ssh-name" class="input" value="my-server" spellcheck="false"></label>
@@ -348,6 +410,9 @@
     <div class="seg prune-ages" role="radiogroup" aria-label="Delete history older than" id="prune-ages"></div>
     <label class="field">For
       <select id="prune-host" class="input"></select></label>
+    <label class="check" id="prune-phone-row" hidden><input id="prune-phone" type="checkbox">
+      Also delete GPS tracks, battery and signal readings
+      <span class="muted" id="prune-phone-size"></span></label>
     <p id="prune-preview" class="prune-preview" aria-live="polite"></p>
     <div class="dialog-actions">
       <button class="btn" type="button" data-action="close">Cancel</button>

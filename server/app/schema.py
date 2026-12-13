@@ -14,7 +14,14 @@ MAX_CONTAINERS = 500
 MAX_VOLUMES = 1000
 MAX_GPUS = 16
 MAX_TEMPS = 64
-TEMP_KINDS = {"cpu", "gpu", "disk", "board", "other"}
+TEMP_KINDS = {"cpu", "gpu", "disk", "board", "battery", "other"}
+MAX_CORES = 64
+# Phone sections (Android hosts). Counts are capped per request so one report
+# can't flood the never-rolled-up tables.
+MAX_FIXES = 400       # GPS fixes in one report (5 s apart, so ~33 minutes' worth)
+MAX_CELLS = 16        # neighbouring cells beside the serving one
+MAX_MISSING = 24      # names of readings Android wouldn't let the agent take
+PLATFORMS = ("linux", "windows", "android")
 
 
 def _num(v, default=0.0):
@@ -147,10 +154,173 @@ def _pct(v, top=100.0):
     return min(max(_num(v), 0.0), top)
 
 
-def normalize(d: dict, max_procs: int) -> dict:
+def _bounded(v, lo, hi):
+    """A number inside [lo, hi], or None (missing, or out of range: a reading we won't store)."""
+    n = _opt(v)
+    return n if n is not None and lo <= n <= hi else None
+
+
+def _rid(v):
+    """A buffered record's own ID, used to store it at most once. None when the agent sent none."""
+    if not isinstance(v, str) or not 1 <= len(v) <= 64:
+        return None
+    return v if all(c.isalnum() or c in "-_:." for c in v) else None
+
+
+# -- phone sections (Android hosts) -------------------------------------------
+#
+# These three are kept forever in their own tables, so they are validated the
+# hardest: every number bounded, every string capped, every count capped, and
+# a record that doesn't pass is dropped with its reason rather than stored.
+
+def _cores(v):
+    """Per-core clock: the Android load proxy (current frequency as a % of the core's maximum)."""
+    if not isinstance(v, dict):
+        return None
+    cores = []
+    for c in _list(v.get("cores"))[:MAX_CORES]:
+        if not isinstance(c, dict):
+            continue
+        cur, top = _bounded(c.get("cur"), 0, 1e11), _bounded(c.get("max"), 1, 1e11)
+        if cur is None or top is None:
+            continue
+        cores.append({"id": _int(c.get("id")), "cur": cur, "max": top,
+                      "percent": _pct(100.0 * cur / top)})
+    if not cores:
+        return None
+    return {"cores": cores, "moving": v.get("moving") is True}
+
+
+def _fix(f, issues):
+    """One GPS fix. Returns None (with a reason) unless it has a usable position."""
+    if not isinstance(f, dict):
+        issues.append("a GPS fix wasn't an object")
+        return None
+    lat, lon = _bounded(f.get("lat"), -90, 90), _bounded(f.get("lon"), -180, 180)
+    if lat is None or lon is None:
+        issues.append("a GPS fix had no latitude/longitude inside -90..90 / -180..180")
+        return None
+    t = _bounded(f.get("t"), 0, 4e9)
+    if t is None:
+        issues.append("a GPS fix had no usable timestamp")
+        return None
+    return {
+        "id": _rid(f.get("id")),
+        "t": t,                                      # when the agent collected it (device clock)
+        "fix_time": _bounded(f.get("fix_time"), 0, 4e9),  # when the receiver got the fix
+        "lat": lat,
+        "lon": lon,
+        "alt": _bounded(f.get("alt"), -1000, 30000),
+        "accuracy": _bounded(f.get("accuracy"), 0, 1e6),
+        "vacc": _bounded(f.get("vacc"), 0, 1e6),
+        "bearing": _bounded(f.get("bearing"), 0, 360),
+        "speed": _bounded(f.get("speed"), 0, 10000),
+        "provider": _str(f.get("provider"), 32),
+    }
+
+
+def _location(v, issues):
+    """GPS fixes from an Android agent's own sampling loop."""
+    if not isinstance(v, dict):
+        return None
+    raw = _list(v.get("fixes"))
+    if len(raw) > MAX_FIXES:
+        issues.append("a report carried %d GPS fixes; only the first %d were kept" % (len(raw), MAX_FIXES))
+    fixes = [f for f in (_fix(x, issues) for x in raw[:MAX_FIXES]) if f is not None]
+    return {
+        "fixes": fixes,
+        "error": _str(v.get("error"), 300) or None,
+        "throttled": v.get("throttled") is True,
+        "dropped": max(_int(v.get("dropped")), 0),
+    }
+
+
+def _battery(v, issues):
+    """Battery from termux-battery-status: percentage, charging state, health, temperature, current."""
+    if not isinstance(v, dict):
+        return None
+    pct = _bounded(v.get("percent"), 0, 100)
+    if pct is None:
+        issues.append("a battery reading had no percentage inside 0..100")
+        return None
+    return {
+        "id": _rid(v.get("id")),
+        "t": _bounded(v.get("t"), 0, 4e9),
+        "percent": pct,
+        "status": _str(v.get("status"), 32),
+        "plugged": _str(v.get("plugged"), 32),
+        "health": _str(v.get("health"), 32),
+        "temp": _temp(v.get("temp")),
+        "current": _bounded(v.get("current"), -1e7, 1e7),  # microamps, negative while discharging
+    }
+
+
+def _cellular(v, issues):
+    """The serving cell and its signal, with neighbouring cells when the API reports them."""
+    if not isinstance(v, dict):
+        return None
+    cells = []
+    for c in _list(v.get("cells"))[:MAX_CELLS]:
+        if not isinstance(c, dict):
+            continue
+        cells.append({"type": _str(c.get("type"), 16), "dbm": _bounded(c.get("dbm"), -200, 50),
+                      "level": _bounded(c.get("level"), 0, 4), "registered": c.get("registered") is True})
+    out = {
+        "id": _rid(v.get("id")),
+        "t": _bounded(v.get("t"), 0, 4e9),
+        "type": _str(v.get("type"), 24),            # lte, gsm, wcdma, nr...
+        "operator": _str(v.get("operator"), 64),
+        "network": _str(v.get("network"), 32),      # what the device calls the data connection
+        "roaming": v.get("roaming") is True,
+        # Whatever the API gives: LTE reports RSRP/RSRQ/SINR, older radios only dBm and a 0-4 level.
+        "dbm": _bounded(v.get("dbm"), -200, 50),
+        "level": _bounded(v.get("level"), 0, 4),
+        "rsrp": _bounded(v.get("rsrp"), -200, 0),
+        "rsrq": _bounded(v.get("rsrq"), -50, 10),
+        "sinr": _bounded(v.get("sinr"), -40, 60),
+        "cells": cells,
+    }
+    if out["dbm"] is None and out["rsrp"] is not None:
+        out["dbm"] = out["rsrp"]  # LTE's RSRP is the signal strength worth charting
+    if out["dbm"] is None and out["level"] is None and not out["type"] and not out["operator"]:
+        issues.append("a cellular reading had neither a signal nor a network")
+        return None
+    return out
+
+
+def _wifi(v):
+    if not isinstance(v, dict):
+        return None
+    return {
+        "ssid": _str(v.get("ssid"), 64),
+        "bssid": _str(v.get("bssid"), 32),
+        "rssi": _bounded(v.get("rssi"), -200, 50),
+        "frequency": _bounded(v.get("frequency"), 0, 1e5),
+        "link_speed": _bounded(v.get("link_speed"), 0, 1e6),
+        "ip": _str(v.get("ip"), 64),
+    }
+
+
+def _android(v):
+    """What the phone could and couldn't read, so the dashboard can say so instead of showing zeros."""
+    if not isinstance(v, dict):
+        return None
+    return {
+        "api": _bounded(v.get("api"), 1, 1000),
+        "device": _str(v.get("device"), 64),
+        "missing": [_str(x, 32) for x in _list(v.get("missing"))[:MAX_MISSING]],
+        "notes": [_str(x, 200) for x in _list(v.get("notes"))[:10]],
+    }
+
+
+def normalize(d: dict, max_procs: int, issues: list | None = None) -> dict:
+    if issues is None:
+        issues = []
     cpu, mem, net, tasks, dio = (_dict(d.get(k)) for k in ("cpu", "memory", "net", "tasks", "disk_io"))
     ncpu = max(_int(cpu.get("count"), 1), 1)
-    load = [_num(x) for x in _list(d.get("load"))[:3]]
+    # A host with no load average at all (Android can't read /proc/loadavg) sends
+    # none, and gets none: a flat zero line would read as an idle machine.
+    load = None if d.get("load") is None else [_num(x) for x in _list(d.get("load"))[:3]] + [0.0] * 3
 
     disks = []
     for x in _list(d.get("disks"))[:MAX_DISKS]:
@@ -210,21 +380,28 @@ def normalize(d: dict, max_procs: int) -> dict:
         "collected_at": _num(d.get("collected_at"), None),
         "hostname": _str(d.get("hostname"), 253),
         # Windows has no load average, so the UI leaves it out there.
-        "platform": "windows" if d.get("platform") == "windows" else "linux",
+        "platform": d["platform"] if d.get("platform") in PLATFORMS else "linux",
         "os": _str(d.get("os")),
         "kernel": _str(d.get("kernel")),
         "arch": _str(d.get("arch"), 32),
         "uptime": _num(d.get("uptime"), None),
         "oom_kills": _counter(d.get("oom_kills")),
-        "cpu": {"count": ncpu, "percent": _pct(cpu.get("percent"))},
-        "load": load + [0.0] * (3 - len(load)),
+        # percent is None where the host can't measure it at all: Android 8 blocks
+        # /proc/stat, so a phone reports its clock proxy (see cpu_clock) instead.
+        "cpu": {"count": ncpu, "percent": None if cpu.get("percent") is None else _pct(cpu.get("percent")),
+                "online": _bounded(cpu.get("online"), 0, MAX_CORES),
+                # CPU of the processes the agent can see, where that's all it can see.
+                "visible_percent": _bounded(cpu.get("visible_percent"), 0, 100.0 * ncpu)},
+        "load": None if load is None else load[:3],
         "memory": {**{k: _num(mem.get(k)) for k in ("total", "available", "used", "swap_total", "swap_used")},
                    "percent": _pct(mem.get("percent"))},
         "disks": disks,
+        # Empty, not zero, when the host can't measure disk I/O at all: Android
+        # denies /proc/diskstats, and an idle-looking disk would be a lie.
         "disk_io": {
-            "read_rate": _num(dio.get("read_rate")),
-            "write_rate": _num(dio.get("write_rate")),
-            "util": _pct(dio.get("util")),
+            "read_rate": _opt(dio.get("read_rate")),
+            "write_rate": _opt(dio.get("write_rate")),
+            "util": None if dio.get("util") is None else _pct(dio.get("util")),
             "devices": devices,
         },
         "net": {"rx_rate": _num(net.get("rx_rate")), "tx_rate": _num(net.get("tx_rate"))},
@@ -233,6 +410,12 @@ def normalize(d: dict, max_procs: int) -> dict:
         # What the agent can do about Docker, so the dashboard can offer the toggle.
         "docker_ctl": _ctl(d.get("docker_ctl")),
         "temps": _temps(d.get("temps")),
+        "cpu_clock": _cores(d.get("cpu_clock")),
+        "location": _location(d.get("location"), issues),
+        "battery": _battery(d.get("battery"), issues),
+        "cellular": _cellular(d.get("cellular"), issues),
+        "wifi": _wifi(d.get("wifi")),
+        "android": _android(d.get("android")),
         "gpu": _gpu(d.get("gpu")),
         "gpu_ctl": _ctl(d.get("gpu_ctl")),
         "processes": processes,

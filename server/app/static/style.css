@@ -524,3 +524,26 @@ td .meter { grid-template-columns: 1fr 52px; }
 .tree-table tr[aria-selected="true"], .tree-table tr:focus-visible { background: var(--surface-2); }
 .scan-file { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; }
 #scan-tab .toolbar { margin-bottom: 8px; }
+
+/* -- Android hosts: the GPS track map --------------------------------- */
+.map { width: 100%; min-height: 60px; padding: 10px 0 0; transition: opacity .2s; }
+.map.loading { opacity: .55; }
+.map > p { margin: 8px 2px 10px; font-size: 13px; }
+.map svg.track { display: block; width: 100%; height: auto; max-width: 100%;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius);
+  touch-action: pan-y; }
+.map .grid { stroke: var(--grid); stroke-width: 1; }
+.map .tick, .map .map-north { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.map .map-north { font-size: 12px; font-weight: 600; }
+.map .hit { cursor: crosshair; }
+.map-accuracy { fill: var(--accent); fill-opacity: .1; stroke: var(--accent); stroke-opacity: .45; stroke-width: 1; }
+.map-track { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.map-dot { fill: var(--accent); fill-opacity: .5; }
+.map-start { fill: var(--surface); stroke: var(--ink-2); stroke-width: 2; }
+.map-last { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
+.map-heading { stroke: var(--accent); stroke-width: 2; }
+.map-scale { stroke: var(--ink-2); stroke-width: 1.5; fill: none; }
+.map-hover { fill: none; stroke: var(--accent); stroke-width: 2; }
+/* The size of the phone readings can be a long sentence: let it wrap. */
+#prune-phone-row { display: flex; align-items: flex-start; flex-wrap: wrap; white-space: normal; }
+#prune-phone-row input { margin-top: 2px; }

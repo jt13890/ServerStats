@@ -91,7 +91,7 @@ def test_malformed_payload_is_normalized(client):
     }
     assert ingest(client, TOKEN_A, evil).status_code == 200
     h = client.get("/api/hosts/alpha", headers=USER).json()
-    assert h["cpu"] == {"count": 1, "percent": 0.0}
+    assert h["cpu"] == {"count": 1, "percent": 0.0, "online": None, "visible_percent": None}
     assert h["load"] == [0.0, 0.0, 0.0]
     assert h["memory"]["total"] == 0.0
     assert h["disks"] == [{"mount": "/", "device": "", "fs": "", "total": 0.0, "used": 0.0, "free": 0.0, "percent": 0.0}]
@@ -1419,7 +1419,9 @@ def test_backfill_fills_a_gap_without_touching_the_live_sample(client):
     snaps = store._db.execute("SELECT COUNT(*) FROM load_snapshots").fetchone()[0]
     reports = _slim_reports(6, time.time() - 600)
     r = _backfill(client, TOKEN_A, reports)
-    assert r.status_code == 200 and r.json() == {"ok": True, "host": "alpha", "stored": 6, "skipped": 0}
+    assert r.status_code == 200 and r.json() == {
+        "ok": True, "host": "alpha", "stored": 6, "skipped": 0, "rejected": 0,
+        "phone": {"fixes": 0, "battery": 0, "cellular": 0}}
     rows = _history_rows(client)
     assert len(rows) == 7 and [c for _, c in rows[:6]] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
     assert (store.state("alpha").received_at, store.state("alpha").data) == before  # still the live one
@@ -1736,8 +1738,8 @@ def test_backfill_shows_in_long_ranges_after_a_rollup(tmp_path):
     for s in range(24 * 3600, 30 * 3600, 900):
         d = normalize(sample(collected_at=t0 + s, interval=900.0, cpu={"count": 4, "percent": 90.0}), 0)
         gap.append(d)
-    stored, skipped = store.record_backfill("alpha", gap, now)
-    assert stored == len(gap) and skipped == 0
+    stored, skipped, phone = store.record_backfill("alpha", gap, now)
+    assert stored == len(gap) and skipped == 0 and not any(phone.values())
 
     def gap_rows(hours):
         rows = store.history("alpha", hours)["metrics"]
@@ -1746,6 +1748,6 @@ def test_backfill_shows_in_long_ranges_after_a_rollup(tmp_path):
         high, rows = gap_rows(hours)
         assert high, f"the backfilled gap is missing from the {hours}h chart"
     # re-sending changes nothing, and it stays consistent with a fresh roll-up
-    assert store.record_backfill("alpha", gap, now) == (0, len(gap))
+    assert store.record_backfill("alpha", gap, now)[:2] == (0, len(gap))
     store.rollup(now)
     assert gap_rows(72)[0]
