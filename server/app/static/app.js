@@ -974,8 +974,14 @@ function renderDetail(name) {
       notes.push(`All ${fmtNum(track.total)} fixes in this range.`);
     }
     if (loc.dropped) notes.push(`${fmtNum(loc.dropped)} fix(es) were dropped before they could be sent.`);
-    notes.push('Drawn without map tiles, so nothing is fetched from outside this server: the grid and scale bar '
-      + 'are in metres. Download the range as GPX for a mapping tool, or CSV for a spreadsheet.');
+    notes.push(tileTemplate()
+      // Worth saying plainly: with tiles on, opening this page asks the tile
+      // host for the squares around the phone, so it learns roughly where it is.
+      ? 'Map tiles come from the server configured in settings.map_tiles, so opening this page tells that '
+        + 'tile host roughly where the phone is. Download the range as GPX for a mapping tool, or CSV for '
+        + 'a spreadsheet.'
+      : 'Drawn without map tiles, so nothing is fetched from outside this server: the grid and scale bar '
+        + 'are in metres. Download the range as GPX for a mapping tool, or CSV for a spreadsheet.');
     $('#gps-note').textContent = notes.join(' ');
   }
 
@@ -1795,6 +1801,127 @@ function gridStep(metres) {
   return steps.find((v) => metres / v <= 6) || steps[steps.length - 1];
 }
 
+// -- optional map tiles ------------------------------------------------------
+// Off unless the operator set settings.map_tiles, which also adds the tile host
+// to the page's img-src. With tiles the map switches to Web Mercator, the
+// projection the tiles themselves are drawn in, so the two line up.
+const TILE = 256;
+const tileTemplate = () => (state.meta && state.meta.map_tiles) || '';
+const MAX_TILES = 80;          // a screenful; never a whole continent of requests
+const MAX_ZOOM = 19;
+
+// Web Mercator, in pixels at a given zoom.
+const mercX = (lon, z) => ((lon + 180) / 360) * TILE * 2 ** z;
+const mercY = (lat, z) => {
+  const r = (Math.min(Math.max(lat, -85.05), 85.05) * Math.PI) / 180;
+  return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * TILE * 2 ** z;
+};
+// How many metres one pixel covers, for the scale bar.
+const mercMetres = (lat, z) => (156543.03392 * Math.cos((lat * Math.PI) / 180)) / 2 ** z;
+
+// The largest zoom at which the track still fits the viewport, tiles capped.
+function fitZoom(fixes, w, h, pad) {
+  const lats = fixes.map((f) => f.lat), lons = fixes.map((f) => f.lon);
+  const [la0, la1] = [Math.min(...lats), Math.max(...lats)];
+  const [lo0, lo1] = [Math.min(...lons), Math.max(...lons)];
+  for (let z = MAX_ZOOM; z > 0; z--) {
+    const padPx = pad / mercMetres((la0 + la1) / 2, z);
+    const dx = Math.abs(mercX(lo1, z) - mercX(lo0, z)) + 2 * padPx;
+    const dy = Math.abs(mercY(la0, z) - mercY(la1, z)) + 2 * padPx;
+    if (dx <= w && dy <= h) return z;   // tileLayer caps how many tiles that costs
+  }
+  return 1;
+}
+
+// The tile images covering the view, as <image> elements placed in it.
+function tileLayer(tpl, z, left, top, w, h) {
+  const g = svg('g', { class: 'map-tiles' });
+  const n = 2 ** z;
+  const x0 = Math.floor(left / TILE), x1 = Math.floor((left + w) / TILE);
+  const y0 = Math.floor(top / TILE), y1 = Math.floor((top + h) / TILE);
+  const subs = ['a', 'b', 'c'];
+  let i = 0;
+  for (let ty = y0; ty <= y1; ty++) {
+    if (ty < 0 || ty >= n) continue;
+    for (let tx = x0; tx <= x1; tx++) {
+      if (++i > MAX_TILES) return g;
+      const url = tpl.replace('{z}', z).replace('{x}', ((tx % n) + n) % n).replace('{y}', ty)
+        .replace('{s}', subs[Math.abs(tx + ty) % subs.length]);
+      g.append(svg('image', {
+        href: url, x: tx * TILE - left, y: ty * TILE - top, width: TILE, height: TILE,
+        decoding: 'async', 'aria-hidden': 'true',
+      }));
+    }
+  }
+  return g;
+}
+
+// The same track over map tiles. Everything about the route is drawn exactly as
+// it is without them; only the projection and the backdrop differ.
+function tiledMap(container, opts, fixes) {
+  const { track, host } = opts;
+  const tpl = tileTemplate();
+  const W = Math.max(container.clientWidth, 280);
+  const H = Math.max(Math.min(Math.round(W * 0.62), 520), 240);
+  const last = fixes[fixes.length - 1];
+  const z = fitZoom(fixes, W, H, Math.max(last.accuracy || 0, 20));
+  const px = fixes.map((f) => ({ ...f, px: mercX(f.lon, z), py: mercY(f.lat, z) }));
+  const end = px[px.length - 1];   // the latest fix, projected
+  const xs = px.map((p) => p.px), ys = px.map((p) => p.py);
+  const left = (Math.min(...xs) + Math.max(...xs)) / 2 - W / 2;
+  const top = (Math.min(...ys) + Math.max(...ys)) / 2 - H / 2;
+  const X = (p) => p.px - left;
+  const Y = (p) => p.py - top;
+  const mPerPx = mercMetres(last.lat, z);
+
+  const root = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, width: W, height: H, tabindex: 0, role: 'img', class: 'track',
+    'aria-label': `GPS track of ${host}: ${fixes.length} fixes, latest ${fmtLatLon(last.lat, last.lon)}`,
+  });
+  container.append(root);
+  root.append(tileLayer(tpl, z, left, top, W, H));
+
+  if (end.accuracy) {
+    root.append(svg('circle', { class: 'map-accuracy', cx: X(end), cy: Y(end),
+      r: Math.max(end.accuracy / mPerPx, 2) }));
+  }
+  // drawn twice: a pale casing under the line, so it reads over any tile
+  const points = px.map((p) => `${X(p).toFixed(1)},${Y(p).toFixed(1)}`).join(' ');
+  root.append(svg('polyline', { class: 'map-casing', points }));
+  root.append(svg('polyline', { class: 'map-track', points }));
+  if (px.length <= 600) {
+    for (const p of px.slice(0, -1)) root.append(svg('circle', { class: 'map-dot', cx: X(p), cy: Y(p), r: 1.8 }));
+  }
+  root.append(svg('circle', { class: 'map-start', cx: X(px[0]), cy: Y(px[0]), r: 4 }));
+  root.append(svg('circle', { class: 'map-last', cx: X(end), cy: Y(end), r: 5.5 }));
+  if (end.bearing != null && end.speed) {
+    const a = ((end.bearing - 90) * Math.PI) / 180;
+    root.append(svg('line', { class: 'map-heading', x1: X(end), y1: Y(end),
+      x2: X(end) + Math.cos(a) * 18, y2: Y(end) + Math.sin(a) * 18 }));
+  }
+
+  // scale bar, in whole metres or kilometres
+  const barMetres = gridStep((W / 4) * mPerPx);
+  const barPx = barMetres / mPerPx;
+  const by = H - 14;
+  for (const [x1, x2, y1, y2] of [[12, 12 + barPx, by, by], [12, 12, by - 4, by + 4],
+                                  [12 + barPx, 12 + barPx, by - 4, by + 4]]) {
+    root.append(svg('line', { class: 'map-scale', x1, x2, y1, y2 }));
+  }
+  const label = svg('text', { class: 'map-label', x: 12 + barPx + 6, y: by + 4 });
+  label.textContent = fmtMetres(barMetres);
+  root.append(label);
+  // The tile provider's attribution: their terms ask for it, so it is on the map.
+  const credit = (state.meta && state.meta.map_attribution) || '';
+  if (credit) {
+    const c = svg('text', { class: 'map-credit', x: W - 8, y: H - 6, 'text-anchor': 'end' });
+    c.textContent = credit;
+    root.append(c);
+  }
+
+  trackHover(root, px, X, Y, W, H);
+}
+
 function trackMap(container, opts) {
   const { track, host } = opts;
   const fixes = (track && track.fixes) || [];
@@ -1803,6 +1930,7 @@ function trackMap(container, opts) {
     container.append(h('p', { class: 'muted', text: opts.empty || 'No GPS fixes in this range.' }));
     return;
   }
+  if (tileTemplate()) return tiledMap(container, opts, fixes);
 
   const W = Math.max(container.clientWidth, 280);
   const H = Math.max(Math.min(Math.round(W * 0.62), 520), 240);
@@ -1876,13 +2004,18 @@ function trackMap(container, opts) {
   north.textContent = '↑ N';
   root.append(north);
 
-  // hover: the nearest fix, with its time, speed and accuracy
+  trackHover(root, pts, (p) => X(p.mx), (p) => Y(p.my), W, H);
+}
+
+// Hover (or tap): the nearest fix, with its time, position, speed and accuracy.
+// Shared by both maps; X and Y place a fix in whichever projection is in use.
+function trackHover(root, pts, X, Y, W, H) {
   const hover = svg('circle', { class: 'map-hover', r: 6, visibility: 'hidden' });
   const hit = svg('rect', { x: 0, y: 0, width: W, height: H, fill: 'transparent', class: 'hit' });
   root.append(hover, hit);
   const tip = $('#tooltip');
   const nearest = (px, py) => pts.reduce((best, p) => {
-    const d = (X(p.mx) - px) ** 2 + (Y(p.my) - py) ** 2;
+    const d = (X(p) - px) ** 2 + (Y(p) - py) ** 2;
     return !best || d < best.d ? { p, d } : best;
   }, null);
 
@@ -1893,8 +2026,8 @@ function trackMap(container, opts) {
     const found = nearest(px, py);
     if (!found) return;
     const p = found.p;
-    hover.setAttribute('cx', X(p.mx));
-    hover.setAttribute('cy', Y(p.my));
+    hover.setAttribute('cx', X(p));
+    hover.setAttribute('cy', Y(p));
     hover.setAttribute('visibility', 'visible');
     tip.replaceChildren(
       h('div', { class: 'tip-title', text: fmtClock(p.ts, true) }),
@@ -2526,7 +2659,8 @@ async function boot() {
   window.addEventListener('scroll', () => { $('#tooltip').hidden = true; }, { passive: true });
   // Polling pauses while the tab is hidden; catch up as soon as it's visible.
   document.addEventListener('visibilitychange', () => { if (!document.hidden) state.ticks.forEach((t) => t()); });
-  route();
+  // Before the first view is drawn: it decides the signed-in name, how long a
+  // host may be quiet, and whether the GPS map has tiles behind it.
   try {
     state.meta = await api('/api/meta');
     if (state.meta.user) {
@@ -2535,6 +2669,7 @@ async function boot() {
       user.hidden = false;
     }
   } catch (e) { console.warn(e); }
+  route();
 }
 
 boot();

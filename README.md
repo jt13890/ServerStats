@@ -1,6 +1,6 @@
 # ServerStats
 
-A small, self-hosted dashboard for the Linux and Windows machines you run. It tracks:
+A small, self-hosted dashboard for the Linux and Windows machines you run, and for Android phones through [Termux](#android--termux-hosts). It tracks:
 
 - **CPU**: total utilization, per-core count, load average (Linux; Windows has no load average)
 - **RAM**: used/available memory and swap
@@ -14,9 +14,12 @@ A small, self-hosted dashboard for the Linux and Windows machines you run. It tr
 - **Load peaks**: each host's page charts the past week's load every 5 minutes, colored by resource, and lists the busiest times. Pick one, or click anywhere on the chart, to see what was running then: the top processes by CPU and by memory, Docker stacks, and the busiest disks. ServerStats keeps the busiest moment of every 5 minutes for 30 days (about 4 MB per host), then the busiest of every hour.
 - **Any point in time**: click any point on a host's history charts (or use the arrow keys and Enter) to see what was happening then. You get that moment's CPU, memory, swap, disk, network, load average, tasks, storage and temperature, its load breakdown, and the top processes, Docker stacks and disks at the busiest recorded moment around it. While a past moment is open, the live parts of the page (tiles, Docker, processes, charts) are paused so nothing shifts under you. **Back to live** resumes them.
 - **Zoom**: drag across any history chart to zoom all of them into that span, as many times as you like. **Reset zoom**, or any range button, zooms back out. Older history shows at the finest detail still kept: raw samples for 3 days, then 5-minute and then hourly averages.
+- **Android phones** (optional): a phone running the agent in Termux reports what Android lets it read, plus its **GPS track** on a map with a time range and GPX/CSV downloads, **battery** (charge, charging state, temperature) and **cellular signal**, each with its own history chart. See [Android / Termux hosts](#android--termux-hosts)
 - **Graph or pie**: every chart card on a host's page has a **Graph | Pie** switch (remembered in your browser). A pie shows the same data over the same range, as the average (storage: the latest sample). Statistics that are parts of a total, like disk read vs write, network received vs sent, and processes vs threads, are a pie of each one's share. Statistics that are a percent of something, like CPU, memory, swap, each disk's space, load per core and temperature, are one ring per series, filled to that percent. Hover a slice or ring for its value.
 
-History is kept forever, and the charts go from the last hour out to a full year. Full-detail samples are kept for 3 days, 5-minute averages for 90 days, and hourly averages after that, so each year of history is only a few MB per host. To free up space, click **Prune** in the top bar. It deletes history older than 1 month, 3 months, 6 months, 1 year, 2 years or 3 years, for all hosts or just one, and shows how much will go before you confirm. It runs in one Docker container with SQLite, has no build step, and is designed to sit behind **Authentik**.
+History is kept forever, and the charts go from the last hour out to a full year. Full-detail samples are kept for 3 days, 5-minute averages for 90 days, and hourly averages after that, so each year of history is only a few MB per host. To free up space, click **Prune** in the top bar. It deletes history older than 1 month, 3 months, 6 months, 1 year, 2 years or 3 years, for all hosts or just one, and shows how much will go before you confirm.
+
+**GPS fixes, battery and cellular readings are never rolled up.** They live in their own tables and are kept exactly as reported, however old: averaging a track would destroy it. They are also the one thing a roll-up or compaction never touches. **Prune** is the only thing that can delete them, and it won't unless you tick **Also delete GPS tracks, battery and signal readings**, which is off every time you open the dialog; the preview counts and sizes them separately. A phone sampling GPS every 5 seconds stores roughly 2 MB of fixes a day. It runs in one Docker container with SQLite, has no build step, and is designed to sit behind **Authentik**.
 
 ## How hosts are monitored: agent or SSH
 
@@ -106,6 +109,117 @@ What differs from Linux:
 - **Processes** are read the way Task Manager reads them, so a standard user sees CPU and memory for every process. The owner account and the executable's full path (instead of the command line) are only known for processes your account may open, so other users' and protected processes show their name only.
 - **Disks** are the fixed drives (C:, D:, …); network, optical and removable drives are left out. Disk I/O is read from each physical drive, and network totals from the physical adapters.
 
+### Android / Termux hosts
+
+An Android phone can report like any other host, with no root. It runs the same agent inside
+[Termux](https://f-droid.org/packages/com.termux/), reports what Android lets it read, and adds what
+only a phone has: where it is, how full its battery is and what its signal is doing. It was built for
+a Galaxy J3 on Android 8.1 used as a cellular relay, where the **GPS track is the point**: it is the
+backup tracker if the thing carrying the phone goes missing.
+
+**On the phone, first.** Install **Termux** and **Termux:API** from the same source (both from F-Droid,
+or both from Google Play - apps from different sources can't talk to each other), open Termux:API once,
+then in Termux:
+
+```sh
+pkg install termux-api python termux-services
+```
+
+Close Termux completely and reopen it (that starts `runsv`), then run the command from **Add host →
+Android**, which looks like:
+
+```sh
+curl -fsSL https://stats.example.com/api/agent/install-termux.sh | sh -s -- --url 'https://stats.example.com' --join '<join key>'
+```
+
+The installer checks what's missing and says so rather than installing anything itself: Python,
+`termux-api`, `termux-services`, and whether the Termux:API **app** actually answers. It enrols with
+the join key, writes the token to `$PREFIX/etc/serverstats-agent.env` (mode 600, never on the command
+line), creates a runit service that takes a `termux-wake-lock`, and prints the `adb` commands below
+without running them. Options: `--token` instead of `--join`, `--name`, `--interval 15`,
+`--gps-interval 5`, `--buffer-hours 48`, `--no-gps`, `--ca-file`, `--uninstall`.
+Logs go to `$PREFIX/var/log/sv/serverstats-agent/` (`svlogd`); in normal operation it writes one line
+per connection change and backlog flush. Start, stop and check it with
+`sv up|down|status serverstats-agent`.
+
+**Three `adb` commands to run once**, from a computer with the phone connected and USB debugging on.
+The installer prints them with the current values filled in; nothing works properly without the first one:
+
+```sh
+# 1. Android 8 throttles a background app's location to one fix per 10 minutes.
+#    Append com.termux.api to whatever is already in the list (don't overwrite it):
+adb shell settings get global location_background_throttle_package_whitelist
+adb shell settings put global location_background_throttle_package_whitelist com.termux.api
+# 2. The location permission, if you didn't grant it in the app:
+adb shell pm grant com.termux.api android.permission.ACCESS_FINE_LOCATION
+# 3. Keep Doze from suspending the agent:
+adb shell dumpsys deviceidle whitelist +com.termux
+adb shell dumpsys deviceidle whitelist +com.termux.api
+```
+
+If fixes start arriving about 10 minutes apart, the throttle whitelist isn't set: the agent logs a
+warning and the host's Location card says so. To start at boot, install **Termux:Boot** and run it
+once; the installer prints the one-line `~/.termux/boot/` script.
+
+**What a phone reports.** Android 8 denies apps a lot of `/proc`, so the agent probes what it can read
+at startup and sends only that. Missing numbers are left empty, never zero, and the dashboard hides
+what the host can't measure.
+
+- **CPU clock, not CPU usage.** `/proc/stat` is unreadable, so there is no real CPU utilisation: the
+  CPU tile reads "—" and the overall Load meter leaves CPU out rather than counting it as idle.
+  Instead the host page gets a **CPU clock** card: each core's current frequency as a share of its
+  maximum, from `cpufreq`. That is what the governor is doing, which is a rough load proxy at best;
+  it's hidden entirely if the clock never moves, because a constant 100% would say nothing.
+- **Also unavailable:** load average (`/proc/loadavg`), disk I/O (`/proc/diskstats`) and
+  `/proc/uptime`. Uptime comes from `CLOCK_BOOTTIME` instead. Memory, network bytes, per-core
+  frequencies and storage are all readable and reported as usual.
+- **Processes:** only Termux's own (about 30), so the **CPU · agent** tile and the process list cover
+  the agent and anything else you run in Termux, not the phone.
+- **Temperatures:** the battery, from `termux-battery-status`, plus every readable thermal zone. Their
+  units are mixed (whole °C on some, thousandths on others) and some aren't temperatures at all, so
+  each zone is converted on its own and anything implausible is dropped.
+- **GPS:** latitude, longitude, altitude, accuracy, vertical accuracy, bearing, speed, provider and the
+  fix's own time, sampled on its own loop about every 5 seconds and carried inside the normal report.
+- **Battery** (percentage, charging state, health, temperature, current) and **cellular** (network
+  type, operator, RSRP/RSRQ/SINR or dBm and bars), each about every 15 seconds. Wi-Fi if it's there.
+
+**On the dashboard.** An Android host's page gains a **Location** card: the track on a map, the latest
+position with its accuracy as a circle, a 30m/3h/24h/7d/30d range, how long ago the last fix was, and
+**Download GPX** (for a mapping tool) and **Download CSV** (for a spreadsheet) for that range. Long
+ranges are thinned evenly for drawing; the downloads and the stored track always have every fix. There
+are tiles for battery and signal, history charts for battery charge, battery temperature and signal
+strength, and battery, signal and time-since-last-fix on the overview card. Hosts that aren't Android
+look exactly as they did.
+
+**The map draws without any map tiles by default**: a scale bar and a grid in metres, so the page
+fetches nothing from outside your server. For real tiles behind the track, set `map_tiles` (and the
+attribution the provider asks for) in `config.yaml`:
+
+```yaml
+settings:
+  map_tiles: https://tile.openstreetmap.org/{z}/{x}/{y}.png
+  map_attribution: "© OpenStreetMap contributors"
+```
+
+That adds **only** that origin to the page's `img-src`; nothing else about the Content-Security-Policy
+changes, and a URL that isn't a plain `http(s)` template with `{z}/{x}/{y}` in it is refused and
+logged. Think about it before you turn it on: every browser that opens the map asks the tile host for
+the squares around the phone, so that host - and anything between - learns roughly where the phone is.
+Your own tile server avoids that. Check the provider's terms, too: OpenStreetMap's public tiles are
+not for heavy use.
+
+**Offline.** The phone is expected to lose signal, so it keeps **48 hours** of everything by default -
+the GPS track included, not just the chart metrics - and sends it oldest first when it gets back, in
+batches, while live reports continue so the dashboard shows it as online meanwhile. The buffer is
+bounded by that time, not by a count, and every record carries an ID so a resend after a lost reply
+can't store a fix twice. See [If the server is offline](#if-the-server-is-offline).
+
+**Remote updates are off** on Android, as on Windows. To update, rerun the installer; it keeps the
+host's token.
+
+**Battery cost.** GPS every 5 seconds with a wake lock is heavy: expect a phone that is charging, or a
+few hours on a J3's battery. `--gps-interval 30` or `--no-gps` cuts it down.
+
 ### Temperatures
 
 Hosts report their temperature sensors, and the host page shows them as a **Temperatures** card, a **Temperature** tile (the hottest CPU sensor, else the hottest sensor), and a history chart of that same number. Temperatures are shown in °F (agents report and the server stores °C). A reading turns amber within 18 °F of the sensor's own high or critical limit, and red at it (sensors with no limit: 176 °F and 194 °F). Hosts with sensors also get a **Temp** row on their card in the overview, with a last-hour sparkline on a fixed 32–212 °F scale. Temperature isn't part of the load. Hosts with no sensors (most VMs and containers) simply don't show any of this.
@@ -118,12 +232,12 @@ Hosts report their temperature sensors, and the host page shows them as a **Temp
 
 When the server can't be reached, agents keep measuring and hold on to their reports, then send them once it's back, so the history charts fill in instead of showing a gap. This needs agent 1.6.0 or newer talking to server 1.11 or newer.
 
-- **What is kept:** only what the history charts use: CPU, memory, load, network, disk I/O and usage, task counts and the hottest temperature. The process list, Docker and GPU data are not kept, so the load peaks and "what was running" views have no detail for the outage, but the charts do.
-- **How long:** 24 hours by default. Change it with `SERVERSTATS_BUFFER_HOURS` or `--buffer-hours` (at most 48; `0` turns it off). When the limit is reached the oldest reports are dropped.
-- **Where:** in `backlog.jsonl` (readable only by the agent's user) in the agent's state directory on systemd and OpenRC hosts, or in the `spool` folder next to the agent on Windows, so a restart or reboot doesn't lose it. If neither is available the reports are kept in memory only and are lost if the agent restarts.
+- **What is kept:** only what the history charts use: CPU, memory, load, network, disk I/O and usage, task counts and the hottest temperature. The process list, Docker and GPU data are not kept, so the load peaks and "what was running" views have no detail for the outage, but the charts do. **On Android**, the GPS track, battery and cellular readings are kept as well - they're the data, not a chart - so an outage costs you nothing but the detail views.
+- **How long:** 24 hours by default, 48 on Android. Change it with `SERVERSTATS_BUFFER_HOURS` or `--buffer-hours` (at most 48; `0` turns it off). When the limit is reached the oldest reports are dropped. The item cap is only a backstop; on Android it's raised so that the 48 hours, not a count, is what decides - 48 h of 15-second reports carrying a fix every 5 s is about 11,500 reports and 34,000 fixes.
+- **Where:** in `backlog.jsonl` (readable only by the agent's user) in the agent's state directory on systemd and OpenRC hosts, or in the `spool` folder next to the agent on Windows and in Termux, so a restart or reboot doesn't lose it. Each report is one appended line, flushed to disk before the call returns, and the file is never rewritten in place: a phone that loses power mid-write loses at most the line it was writing, and that half-written line is skipped when the file is read back. If neither is available the reports are kept in memory only and are lost if the agent restarts.
 - **While the server is away:** the agent still measures every interval, but retries the server less often (up to every 5 minutes), as it always has. When a report gets through, the saved ones follow, oldest first, a few hundred per report.
 - **Only for an outage:** an agent buffers only if the server says it understands buffered reports, so an older server gets nothing extra. A refusal such as 401/403 (wrong token) or a redirect to a login page (the auth proxy isn't excluded for `/api/ingest`) is not treated as "offline": nothing is buffered, and the agent logs the problem as before. Timeouts, connection errors and 408, 425, 429 and 5xx answers (including a proxy's 502/503/504 while the server is down) count as offline.
-- **Safe to resend:** the server only fills in history. Buffered reports never make a host look online and never replace its live data, reports that overlap existing history are skipped, and the agent's clock is corrected against the server's. Buffered reports go to the same `/api/ingest` address, so there's no new proxy rule to add.
+- **Safe to resend:** the server only fills in history. Buffered reports never make a host look online and never replace its live data, reports that overlap existing history are skipped, and the agent's clock is corrected against the server's - though the raw device time and the fix's own time are stored alongside, never overwritten. GPS, battery and cellular readings are de-duplicated by their record ID instead of that overlap rule, which would otherwise throw away fixes taken seconds apart. Buffered reports go to the same `/api/ingest` address, so there's no new proxy rule to add.
 - **Updating:** Linux hosts get 1.6.0 with **Update agents** after the server is updated; on Windows, rerun the installer (it also creates the `spool` folder).
 
 ### Updating agents
@@ -314,7 +428,7 @@ For Caddy, Nginx Proxy Manager, and others, follow [Authentik's proxy provider d
 ## Security notes
 
 **Where code can come from:**
-- **Remote updates are the one deliberate exception.** A Linux agent that accepts them (the default) runs agent code the server provides when you click Update, so the server is trusted with code on those hosts. Windows agents never accept them. Install with `--no-updates` to opt a host out; see [Updating agents](#updating-agents). Update requests need the SSO header and a custom request header, so another site can't trigger one through your browser.
+- **Remote updates are the one deliberate exception.** A Linux agent that accepts them (the default) runs agent code the server provides when you click Update, so the server is trusted with code on those hosts. Windows and Android agents never accept them. Install with `--no-updates` to opt a host out; see [Updating agents](#updating-agents). Update requests need the SSO header and a custom request header, so another site can't trigger one through your browser.
 - Apart from updates, the **agent** only sends data, plus the on-demand [disk usage scans](#disk-usage-scans) a signed-in user requests: the server's reply can name a folder to list (names, sizes and dates, read-only), which the agent validates before it walks it. Where the scan helper is installed, that walk is done by the helper as root and can include folders only root can open. It doesn't interpret anything else the server returns, and it refuses HTTP redirects, so the token can't be bounced elsewhere.
 - In **SSH mode** the key is locked to the collector (see above), and ServerStats refuses hosts where it isn't.
 - The **server** never executes, evaluates or unpickles anything. The config is read with `yaml.safe_load`, SQL is parameterized, and host data is validated against a strict schema. A test checks the server code for exec paths.
@@ -323,14 +437,15 @@ For Caddy, Nginx Proxy Manager, and others, follow [Authentik's proxy provider d
 Also:
 
 - **Don't expose port 8080 directly.** The SSO check trusts the `X-authentik-username` header, which is only meaningful when every request comes through your proxy. The compose file binds to `127.0.0.1`; with Traefik, use a Docker network and no published port.
-- Agent tokens are compared in constant time. Ingest payloads are capped at 4 MiB and normalized to a strict schema. Everything from hosts (process names, command lines) is rendered as text, never HTML. The UI sends a strict Content-Security-Policy.
+- Agent tokens are compared in constant time. Ingest payloads are capped at 4 MiB and normalized to a strict schema: that includes a phone's position, battery and cellular readings, which are range-checked (latitude −90..90, longitude −180..180, accuracy ≥ 0 and so on), capped in length and in number per request. A reading that fails is dropped with a logged reason and still counts as received, so one bad record can't wedge a backlog. Everything from hosts (process names, command lines) is rendered as text, never HTML. The UI sends a strict Content-Security-Policy; the only thing that can widen it is `settings.map_tiles`, which adds one named tile origin to `img-src` (see [Android / Termux hosts](#android--termux-hosts)).
 - The UI only changes things through a few buttons: updating agents, the Docker and GPU switches, removing a host, **Prune**, and making a new join key.
+- **In Termux** the agent's token lives in `$PREFIX/etc/serverstats-agent.env`, mode 600, readable only by the Termux user; it is never passed on the command line, where `ps` would show it. The enrolment join key is passed to the installer's Python through the environment for the same reason.
 - **On Windows** the agent's token lives in `%LOCALAPPDATA%\ServerStats\agent.env`, readable only by you and administrators. With `-Service` it is in `C:\ProgramData\ServerStats`, where only administrators and SYSTEM can change it and the unprivileged `LOCAL SERVICE` account that runs the agent can read it.
 - The app runs as a non-root user (uid 10001) with no capabilities, `no-new-privileges`, and a read-only root filesystem. A startup script runs as root only long enough to make the bind-mounted `config` folder writable for that user (the only capabilities it's given are `CHOWN`, `SETUID` and `SETGID`), then drops to it for good. Persistent state lives in the `/data` volume: the SQLite DB, the join key, the SSH key, and pinned host keys.
 
 ## Configuration
 
-See [`config.example.yaml`](config.example.yaml) for all options: offline threshold, SSH poll interval, process cap, and auth header.
+See [`config.example.yaml`](config.example.yaml) for all options: offline threshold, SSH poll interval, process cap, auth header, and the optional `map_tiles` / `map_attribution` for the GPS map.
 
 | Env var | Default | |
 |---|---|---|

@@ -194,9 +194,15 @@ async def auth_and_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "same-origin"
+    # The one thing the page may load from elsewhere, and only when the operator
+    # has configured it: map tiles behind an Android host's GPS track. The origin
+    # is named here explicitly, nothing else is widened, and with no tiles
+    # configured the policy is exactly what it always was.
+    tiles = cfg.tile_origin(settings.map_tiles)
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+        "default-src 'self'; img-src 'self' data:%s; style-src 'self'; script-src 'self'; "
         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        % ((" " + tiles) if tiles else "")
     )
     return response
 
@@ -290,6 +296,9 @@ async def meta(request: Request):
         "prune_options": [{"days": d, "label": label} for d, label in PRUNE_OPTIONS.items()],
         "agent_version": AGENT_VERSION,
         "join_key": request.app.state.join_key,
+        # Empty unless the operator configured tiles (see settings.map_tiles).
+        "map_tiles": settings.map_tiles,
+        "map_attribution": settings.map_attribution,
     }
 
 

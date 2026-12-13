@@ -547,3 +547,11 @@ td .meter { grid-template-columns: 1fr 52px; }
 /* The size of the phone readings can be a long sentence: let it wrap. */
 #prune-phone-row { display: flex; align-items: flex-start; flex-wrap: wrap; white-space: normal; }
 #prune-phone-row input { margin-top: 2px; }
+/* Map tiles, when settings.map_tiles is set (otherwise none of this is drawn). */
+.map-tiles image { image-rendering: auto; }
+.map-casing { fill: none; stroke: var(--surface); stroke-width: 5; stroke-opacity: .85;
+  stroke-linejoin: round; stroke-linecap: round; }
+.map-label { font-size: 11px; fill: var(--ink-2); paint-order: stroke; stroke: var(--surface);
+  stroke-width: 3; stroke-linejoin: round; }
+.map-credit { font-size: 10.5px; fill: var(--ink-2); paint-order: stroke; stroke: var(--surface);
+  stroke-width: 3; stroke-linejoin: round; }
