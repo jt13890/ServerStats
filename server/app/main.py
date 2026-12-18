@@ -194,16 +194,22 @@ async def auth_and_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     # The one thing the page may load from elsewhere, and only when the operator
-    # has configured it: map tiles behind an Android host's GPS track. The origin
-    # is named here explicitly, nothing else is widened, and with no tiles
-    # configured the policy is exactly what it always was.
-    tiles = cfg.tile_origin(settings.map_tiles)
+    # has configured it: map tiles behind an Android host's GPS track, and the
+    # optional satellite layer beside it. Each origin is named here explicitly,
+    # nothing else is widened, and with no tiles configured the policy is exactly
+    # what it always was.
+    origins = []
+    for url in (settings.map_tiles, settings.map_satellite):
+        origin = cfg.tile_origin(url)
+        if origin and origin not in origins:
+            origins.append(origin)
+    tiles = " ".join(origins)
     # Tile servers commonly refuse requests that carry no Referer at all -- the
     # OpenStreetMap ones serve a "blocked" tile for it -- so a strict same-origin
     # policy makes every tile fail. With tiles configured, send the bare origin
     # cross-origin (scheme://host, never the path or query, so a host name under
     # /hosts/<name> is not leaked), and nothing at all when they are off. The CSP
-    # above means the tile host is the only place a cross-origin request can go.
+    # above means a tile host is the only place a cross-origin request can go.
     response.headers["Referrer-Policy"] = (
         "strict-origin-when-cross-origin" if tiles else "same-origin"
     )
@@ -307,6 +313,8 @@ async def meta(request: Request):
         # Empty unless the operator configured tiles (see settings.map_tiles).
         "map_tiles": settings.map_tiles,
         "map_attribution": settings.map_attribution,
+        "map_satellite": settings.map_satellite,
+        "map_satellite_attribution": settings.map_satellite_attribution,
     }
 
 

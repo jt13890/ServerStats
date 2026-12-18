@@ -2076,3 +2076,53 @@ def test_map_tiles_are_off_until_configured_and_then_named_in_the_csp(tmp_path, 
         assert r.headers["content-security-policy"] == plain
         assert r.headers["referrer-policy"] == "same-origin"
         assert c.get("/api/meta", headers=USER).json()["map_tiles"] == ""
+
+
+def test_the_satellite_layer_is_a_second_origin_and_nothing_more(tmp_path, monkeypatch):
+    """Satellite imagery is an independent layer: it can be configured on its
+    own, it adds exactly its own origin to img-src, and a bad one is dropped
+    without touching the other."""
+    from app import config
+    from app.config import _tile_url
+
+    # imagery services commonly serve {z}/{y}/{x} and no file extension, so the
+    # placeholders have to be accepted in any order
+    esri = "https://sat.example.com/tiles/{z}/{y}/{x}"
+    assert _tile_url(esri) == esri
+
+    def client_for(extra):
+        cfg_file = tmp_path / ("sat%d.yaml" % len(extra))
+        cfg_file.write_text(CONFIG.replace("settings:\n", "settings:\n" + extra, 1))
+        monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(config.load, "__defaults__", (cfg_file,))
+        from app.main import app
+        return TestClient(app)
+
+    def img_src(r):
+        for part in r.headers["content-security-policy"].split(";"):
+            if part.strip().startswith("img-src"):
+                return part.strip()
+        raise AssertionError("no img-src")
+
+    road = "https://tile.example.com/{z}/{x}/{y}.png"
+    # satellite alone: its origin, and the map layer stays empty
+    with client_for("  map_satellite: %s\n  map_satellite_attribution: Esri\n" % esri) as c:
+        r = c.get("/", headers=USER)
+        assert img_src(r) == "img-src 'self' data: https://sat.example.com"
+        assert r.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+        meta = c.get("/api/meta", headers=USER).json()
+        assert meta["map_satellite"] == esri and meta["map_satellite_attribution"] == "Esri"
+        assert meta["map_tiles"] == ""
+    # both: both origins, in order, and neither is merged into the other
+    with client_for("  map_tiles: %s\n  map_satellite: %s\n" % (road, esri)) as c:
+        assert img_src(c.get("/", headers=USER)) == \
+            "img-src 'self' data: https://tile.example.com https://sat.example.com"
+    # the same host twice is named once
+    with client_for("  map_tiles: %s\n  map_satellite: https://tile.example.com/sat/{z}/{y}/{x}\n" % road) as c:
+        assert img_src(c.get("/", headers=USER)) == "img-src 'self' data: https://tile.example.com"
+    # a bad satellite URL drops that layer and leaves the map one alone
+    with client_for("  map_tiles: %s\n  map_satellite: javascript:alert(1)//{z}{x}{y}\n" % road) as c:
+        r = c.get("/", headers=USER)
+        assert img_src(r) == "img-src 'self' data: https://tile.example.com"
+        meta = c.get("/api/meta", headers=USER).json()
+        assert meta["map_satellite"] == "" and meta["map_tiles"] == road

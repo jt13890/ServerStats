@@ -906,19 +906,30 @@ function renderDetail(name) {
   }));
   markTrackRange();
 
-  // Map or plain grid. The track is already loaded either way, so this only
-  // redraws: no fetch, and with "Plain" nothing is asked of the tile host.
-  const viewBtns = [...document.querySelectorAll('#gps-view button')];
+  // Which backdrop the track is drawn on. The track is already loaded whichever
+  // is picked, so this only redraws: no fetch, and with "Plain" nothing at all
+  // is asked of a tile host. Only the configured layers get a button.
   const markTrackView = () => {
-    $('#gps-view').hidden = !tilesConfigured();
-    viewBtns.forEach((b) => b.setAttribute('aria-checked', String((b.dataset.tiles === '1') === wantTiles)));
+    const layers = tileLayers();
+    const seg = $('#gps-view');
+    seg.hidden = !layers.length;
+    if (seg.hidden) return;
+    const want = (currentLayer() || {}).id || 'plain';
+    seg.replaceChildren(...[...layers, { id: 'plain', label: 'Plain', hint: 'Plain grid, no tiles' }]
+      .map((l) => {
+        const b = h('button', { type: 'button', text: l.label });
+        b.setAttribute('role', 'radio');
+        b.setAttribute('aria-label', l.hint);
+        b.setAttribute('aria-checked', String(l.id === want));
+        b.addEventListener('click', () => {
+          mapView = l.id;
+          savePref('mapView', mapView);
+          markTrackView();
+          drawPhone();
+        });
+        return b;
+      }));
   };
-  viewBtns.forEach((b) => b.addEventListener('click', () => {
-    wantTiles = b.dataset.tiles === '1';
-    savePref('mapTiles', wantTiles);
-    markTrackView();
-    drawPhone();
-  }));
   markTrackView();
 
   async function loadTrack() {
@@ -992,13 +1003,15 @@ function renderDetail(name) {
     if (loc.dropped) notes.push(`${fmtNum(loc.dropped)} fix(es) were dropped before they could be sent.`);
     // Worth saying plainly: with tiles on, opening this page asks the tile host
     // for the squares around the phone, so it learns roughly where it is.
-    notes.push(tileTemplate()
-      ? 'Map tiles come from the server configured in settings.map_tiles, so opening this page tells that '
-        + 'tile host roughly where the phone is; Plain draws the track on a grid instead and asks it for '
-        + 'nothing.'
+    const layer = currentLayer();
+    notes.push(layer
+      ? `${layer.label} tiles come from the server configured in settings.${layer.url}, so opening this `
+        + 'page tells that tile host roughly where the phone is; Plain draws the track on a grid instead '
+        + 'and asks it for nothing.'
       : (tilesConfigured()
-        ? 'Drawn on a plain grid in metres: nothing is fetched from outside this server. Map adds the '
-          + 'configured map tiles, which tells that tile host roughly where the phone is.'
+        ? 'Drawn on a plain grid in metres: nothing is fetched from outside this server. '
+          + `${tileLayers().map((l) => l.label).join(' and ')} fetch tiles, which tells that tile host `
+          + 'roughly where the phone is.'
         : 'Drawn without map tiles, so nothing is fetched from outside this server: the grid and scale bar '
           + 'are in metres.'));
     notes.push('Download the range as GPX for a mapping tool, or CSV for a spreadsheet.');
@@ -1826,13 +1839,23 @@ function gridStep(metres) {
 // to the page's img-src. With tiles the map switches to Web Mercator, the
 // projection the tiles themselves are drawn in, so the two line up.
 const TILE = 256;
-// Whether the operator configured tiles at all, and whether this browser wants
-// them: the toggle on an Android host's Location card only appears when they
-// are configured, and "Plain" is how you look at the track without telling the
-// tile host where the phone is.
-const tilesConfigured = () => !!(state.meta && state.meta.map_tiles);
-let wantTiles = loadPref('mapTiles', true);
-const tileTemplate = () => (wantTiles && tilesConfigured() ? state.meta.map_tiles : '');
+// The backdrops an Android host's track can be drawn on. Whichever of the two
+// tile layers the operator configured are offered, plus "Plain", which is the
+// grid in metres and asks no tile host for anything. The switch only appears
+// when there is something to switch to.
+const LAYERS = [
+  { id: 'map', label: 'Map', hint: 'Map tiles', url: 'map_tiles', credit: 'map_attribution' },
+  { id: 'satellite', label: 'Satellite', hint: 'Satellite imagery',
+    url: 'map_satellite', credit: 'map_satellite_attribution' },
+];
+const tileLayers = () => LAYERS.filter((l) => !!(state.meta && state.meta[l.url]));
+const tilesConfigured = () => tileLayers().length > 0;
+let mapView = loadPref('mapView', 'map');
+// The chosen layer, or null for the plain grid -- which is also what you get if
+// the one this browser remembers is no longer configured.
+const currentLayer = () => tileLayers().find((l) => l.id === mapView) || null;
+const tileTemplate = () => { const l = currentLayer(); return l ? state.meta[l.url] : ''; };
+const tileCredit = () => { const l = currentLayer(); return (l && state.meta[l.credit]) || ''; };
 const MAX_TILES = 80;          // a screenful; never a whole continent of requests
 const MAX_ZOOM = 19;
 
@@ -1930,15 +1953,18 @@ function tiledMap(container, opts, fixes) {
   const barMetres = gridStep((W / 4) * mPerPx);
   const barPx = barMetres / mPerPx;
   const by = H - 14;
-  for (const [x1, x2, y1, y2] of [[12, 12 + barPx, by, by], [12, 12, by - 4, by + 4],
-                                  [12 + barPx, 12 + barPx, by - 4, by + 4]]) {
-    root.append(svg('line', { class: 'map-scale', x1, x2, y1, y2 }));
+  // Cased like the track: satellite imagery is dark and busy, and a bare hairline
+  // scale bar disappears into it.
+  const bar = [[12, 12 + barPx, by, by], [12, 12, by - 4, by + 4],
+               [12 + barPx, 12 + barPx, by - 4, by + 4]];
+  for (const cls of ['map-scale-casing', 'map-scale']) {
+    for (const [x1, x2, y1, y2] of bar) root.append(svg('line', { class: cls, x1, x2, y1, y2 }));
   }
   const label = svg('text', { class: 'map-label', x: 12 + barPx + 6, y: by + 4 });
   label.textContent = fmtMetres(barMetres);
   root.append(label);
   // The tile provider's attribution: their terms ask for it, so it is on the map.
-  const credit = (state.meta && state.meta.map_attribution) || '';
+  const credit = tileCredit();
   if (credit) {
     const c = svg('text', { class: 'map-credit', x: W - 8, y: H - 6, 'text-anchor': 'end' });
     c.textContent = credit;

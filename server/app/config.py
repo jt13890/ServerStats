@@ -68,6 +68,10 @@ settings:
   # the path - because tile servers commonly refuse a request without one.
   # map_tiles: https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png
   # map_attribution: "(c) OpenStreetMap contributors"
+  # An optional second layer, offered as "Satellite" beside it. Placeholders may
+  # be in any order: imagery services often serve {{z}}/{{y}}/{{x}}.
+  # map_satellite: https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}
+  # map_satellite_attribution: "Imagery (c) Esri"
 
 # Chat notifications. Create an incoming webhook in Rocket.Chat (Administration
 # > Integrations > New > Incoming) and paste its URL here, or put it in .env as
@@ -116,20 +120,22 @@ def _write_default(path: Path) -> None:
 TILE_RE = re.compile(r"^https?://[A-Za-z0-9.\-]+(:\d+)?(/[^\s\"'<>]*)?$")
 
 
-def _tile_url(raw) -> str:
+def _tile_url(raw, setting: str = "map_tiles") -> str:
     """A tile template, or "" if there isn't a usable one.
 
     It has to be a plain http(s) URL with {z}/{x}/{y} in it and nothing that
     could break out of the img-src we build from it: the origin goes into the
-    page's Content-Security-Policy, so a malformed one would widen it.
+    page's Content-Security-Policy, so a malformed one would widen it. The
+    placeholders may come in any order, because satellite layers often serve
+    {z}/{y}/{x}.
     """
     url = str(raw or "").strip()
     if not url:
         return ""
     probe = url.replace("{z}", "0").replace("{x}", "0").replace("{y}", "0").replace("{s}", "a")
     if not all(t in url for t in ("{z}", "{x}", "{y}")) or not TILE_RE.match(probe):
-        log.warning("settings.map_tiles is not a usable tile URL (needs http(s) and {z}/{x}/{y}): %r; "
-                    "drawing the track without tiles", url)
+        log.warning("settings.%s is not a usable tile URL (needs http(s) and {z}/{x}/{y}): %r; "
+                    "leaving that layer off", setting, url)
         return ""
     return url[:300]
 
@@ -185,6 +191,10 @@ class Settings:
     # draws tells that host roughly where the phone is. See map_tiles_url().
     map_tiles: str = ""
     map_attribution: str = ""
+    # A second, optional layer offered beside it: aerial/satellite imagery, from
+    # whichever provider you have the right to use. Same rules as map_tiles.
+    map_satellite: str = ""
+    map_satellite_attribution: str = ""
 
 
 @dataclass
@@ -281,6 +291,8 @@ def load(path: Path | None = None) -> Config:
         enrollment=bool(s.get("enrollment", True)),
         map_tiles=_tile_url(s.get("map_tiles")),
         map_attribution=str(s.get("map_attribution", ""))[:200],
+        map_satellite=_tile_url(s.get("map_satellite"), "map_satellite"),
+        map_satellite_attribution=str(s.get("map_satellite_attribution", ""))[:200],
     )
     # .env can switch the SSO check off for a LAN test without editing this file.
     env_require = _env_bool("SERVERSTATS_REQUIRE_AUTH_HEADER")

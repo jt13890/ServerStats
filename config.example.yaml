@@ -32,6 +32,11 @@ settings:
   # never the path - because tile servers commonly refuse a request without one.
   # map_tiles: https://tile.openstreetmap.org/{z}/{x}/{y}.png
   # map_attribution: "(c) OpenStreetMap contributors"
+  # An optional second layer, offered as "Satellite" beside the map. Everything
+  # above applies to it too. Placeholders may be in any order: imagery services
+  # often serve {z}/{y}/{x}. Use a provider whose terms cover what you're doing.
+  # map_satellite: https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}
+  # map_satellite_attribution: "Imagery (c) Esri"
 
 # Hosts that join with the join key don't need to be listed here.
 hosts:

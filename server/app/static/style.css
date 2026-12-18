@@ -555,3 +555,5 @@ td .meter { grid-template-columns: 1fr 52px; }
   stroke-width: 3; stroke-linejoin: round; }
 .map-credit { font-size: 10.5px; fill: var(--ink-2); paint-order: stroke; stroke: var(--surface);
   stroke-width: 3; stroke-linejoin: round; }
+.map-scale-casing { stroke: var(--surface); stroke-width: 4; stroke-opacity: .85; fill: none;
+  stroke-linecap: round; }
