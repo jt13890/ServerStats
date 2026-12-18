@@ -207,7 +207,13 @@ configured the switch isn't there, because there is nothing to switch to.
 
 Setting `map_tiles` adds **only** that origin to the page's `img-src`; nothing else about the
 Content-Security-Policy changes, and a URL that isn't a plain `http(s)` template with `{z}/{x}/{y}`
-in it is refused and logged. Think about it before you turn it on: every browser that opens the map asks the tile host for
+in it is refused and logged. It also relaxes `Referrer-Policy` from `same-origin` to
+`strict-origin-when-cross-origin`, because tile servers commonly refuse a request that carries no
+`Referer` at all - OpenStreetMap's answer one with a "blocked" tile, so every square comes back as a
+hazard stripe. Only the bare origin goes out (`https://stats.example.com`, never the path, so which
+host you were looking at stays here), and the CSP means the tile host is the only place a
+cross-origin request can go. With no tiles configured the policy is `same-origin`, exactly as before.
+Think about it before you turn it on: every browser that opens the map asks the tile host for
 the squares around the phone, so that host - and anything between - learns roughly where the phone is.
 Your own tile server avoids that. Check the provider's terms, too: OpenStreetMap's public tiles are
 not for heavy use.
@@ -441,7 +447,7 @@ For Caddy, Nginx Proxy Manager, and others, follow [Authentik's proxy provider d
 Also:
 
 - **Don't expose port 8080 directly.** The SSO check trusts the `X-authentik-username` header, which is only meaningful when every request comes through your proxy. The compose file binds to `127.0.0.1`; with Traefik, use a Docker network and no published port.
-- Agent tokens are compared in constant time. Ingest payloads are capped at 4 MiB and normalized to a strict schema: that includes a phone's position, battery and cellular readings, which are range-checked (latitude −90..90, longitude −180..180, accuracy ≥ 0 and so on), capped in length and in number per request. A reading that fails is dropped with a logged reason and still counts as received, so one bad record can't wedge a backlog. Everything from hosts (process names, command lines) is rendered as text, never HTML. The UI sends a strict Content-Security-Policy; the only thing that can widen it is `settings.map_tiles`, which adds one named tile origin to `img-src` (see [Android / Termux hosts](#android--termux-hosts)).
+- Agent tokens are compared in constant time. Ingest payloads are capped at 4 MiB and normalized to a strict schema: that includes a phone's position, battery and cellular readings, which are range-checked (latitude −90..90, longitude −180..180, accuracy ≥ 0 and so on), capped in length and in number per request. A reading that fails is dropped with a logged reason and still counts as received, so one bad record can't wedge a backlog. Everything from hosts (process names, command lines) is rendered as text, never HTML. The UI sends a strict Content-Security-Policy; the only thing that can widen it is `settings.map_tiles`, which adds one named tile origin to `img-src` and relaxes `Referrer-Policy` to `strict-origin-when-cross-origin` so that origin will serve the tiles (see [Android / Termux hosts](#android--termux-hosts)).
 - The UI only changes things through a few buttons: updating agents, the Docker and GPU switches, removing a host, **Prune**, and making a new join key.
 - **In Termux** the agent's token lives in `$PREFIX/etc/serverstats-agent.env`, mode 600, readable only by the Termux user; it is never passed on the command line, where `ps` would show it. The enrolment join key is passed to the installer's Python through the environment for the same reason.
 - **On Windows** the agent's token lives in `%LOCALAPPDATA%\ServerStats\agent.env`, readable only by you and administrators. With `-Service` it is in `C:\ProgramData\ServerStats`, where only administrators and SYSTEM can change it and the unprivileged `LOCAL SERVICE` account that runs the agent can read it.

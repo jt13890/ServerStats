@@ -2058,13 +2058,21 @@ def test_map_tiles_are_off_until_configured_and_then_named_in_the_csp(tmp_path, 
     with client_for("") as c:
         r = c.get("/", headers=USER)
         assert r.headers["content-security-policy"] == plain
+        assert r.headers["referrer-policy"] == "same-origin"
         assert c.get("/api/meta", headers=USER).json()["map_tiles"] == ""
     with client_for("  map_tiles: %s\n  map_attribution: Example\n" % good) as c:
-        csp = c.get("/", headers=USER).headers["content-security-policy"]
-        assert csp == plain.replace("data:;", "data: https://tile.example.com;")
+        r = c.get("/", headers=USER)
+        assert r.headers["content-security-policy"] == plain.replace(
+            "data:;", "data: https://tile.example.com;")
+        # Tile servers refuse a request with no Referer at all -- OpenStreetMap's
+        # answer it with a "blocked" tile -- so same-origin would break every map.
+        # The origin alone goes out, and only to the one host the CSP allows.
+        assert r.headers["referrer-policy"] == "strict-origin-when-cross-origin"
         meta = c.get("/api/meta", headers=USER).json()
         assert meta["map_tiles"] == good and meta["map_attribution"] == "Example"
     # a URL that doesn't pass the check leaves the page exactly as it was
     with client_for("  map_tiles: nonsense\n") as c:
-        assert c.get("/", headers=USER).headers["content-security-policy"] == plain
+        r = c.get("/", headers=USER)
+        assert r.headers["content-security-policy"] == plain
+        assert r.headers["referrer-policy"] == "same-origin"
         assert c.get("/api/meta", headers=USER).json()["map_tiles"] == ""

@@ -193,12 +193,20 @@ async def auth_and_headers(request: Request, call_next):
         response.headers["Cache-Control"] = "no-cache"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "same-origin"
     # The one thing the page may load from elsewhere, and only when the operator
     # has configured it: map tiles behind an Android host's GPS track. The origin
     # is named here explicitly, nothing else is widened, and with no tiles
     # configured the policy is exactly what it always was.
     tiles = cfg.tile_origin(settings.map_tiles)
+    # Tile servers commonly refuse requests that carry no Referer at all -- the
+    # OpenStreetMap ones serve a "blocked" tile for it -- so a strict same-origin
+    # policy makes every tile fail. With tiles configured, send the bare origin
+    # cross-origin (scheme://host, never the path or query, so a host name under
+    # /hosts/<name> is not leaked), and nothing at all when they are off. The CSP
+    # above means the tile host is the only place a cross-origin request can go.
+    response.headers["Referrer-Policy"] = (
+        "strict-origin-when-cross-origin" if tiles else "same-origin"
+    )
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; img-src 'self' data:%s; style-src 'self'; script-src 'self'; "
         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"

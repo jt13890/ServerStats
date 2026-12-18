@@ -63,7 +63,9 @@ settings:
   # around the phone - which tells it, and anything between, roughly where the
   # phone is. Use your own tile server if that matters. Check the tile provider's
   # terms (OpenStreetMap's public tiles are not for heavy use) and set the
-  # attribution they ask for; it is shown under the map.
+  # attribution they ask for; it is shown under the map. Setting this also sends
+  # the tile host this server's origin as the Referer - only the origin, never
+  # the path - because tile servers commonly refuse a request without one.
   # map_tiles: https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png
   # map_attribution: "(c) OpenStreetMap contributors"
 
