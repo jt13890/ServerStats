@@ -60,6 +60,21 @@ def test_agent_endpoints_bypass_sso(client):
     r = client.get("/api/agent/serverstats_agent.py")
     assert r.status_code == 200 and r.text.startswith("#!/usr/bin/env python3")
     assert client.get("/api/agent/install.sh").status_code == 200
+    assert client.get("/api/agent/install-termux.sh").status_code == 200
+
+
+def test_every_served_agent_file_is_in_the_image():
+    """An installer the server offers has to be COPYed into the container, or
+    the endpoint 404s in Docker while passing every test on a checkout."""
+    from app import main
+    root = main.AGENT_SCRIPT.resolve().parent.parent   # the agent/ folder's repo
+    dockerfile = (root / "Dockerfile").read_text()
+    copied = [line for line in dockerfile.splitlines() if line.startswith("COPY agent/")]
+    assert copied, "the Dockerfile no longer copies the agent files"
+    for served in (main.AGENT_SCRIPT, main.INSTALL_SH, main.INSTALL_PS1, main.INSTALL_TERMUX):
+        assert served.exists(), served
+        assert any("agent/" + served.name in line for line in copied), \
+            "%s is served but never copied into the image" % served.name
 
 
 def test_ingest_rejects_bad_token(client):
