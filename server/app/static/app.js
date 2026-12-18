@@ -894,6 +894,7 @@ function renderDetail(name) {
   let trackHours = loadPref('trackHours', 3);
   let track = null;
   let trackSeq = 0;
+  resetMapView();   // a fresh host starts fitted to its track
   const gpsRangeBtns = [...document.querySelectorAll('#gps-range button')];
   const markTrackRange = () => gpsRangeBtns.forEach((b) => {
     b.setAttribute('aria-checked', String(Number(b.dataset.hours) === trackHours));
@@ -902,6 +903,7 @@ function renderDetail(name) {
     trackHours = Number(b.dataset.hours);
     savePref('trackHours', trackHours);
     markTrackRange();
+    resetMapView();   // a different span of track wants a different view
     loadTrack();
   }));
   markTrackRange();
@@ -1858,6 +1860,38 @@ const tileTemplate = () => { const l = currentLayer(); return l ? state.meta[l.u
 const tileCredit = () => { const l = currentLayer(); return (l && state.meta[l.credit]) || ''; };
 const MAX_TILES = 80;          // a screenful; never a whole continent of requests
 const MAX_ZOOM = 19;
+const MIN_ZOOM = 2;
+// A ring of tiles beyond the edges, so a drag reveals map rather than white.
+const OVERSCAN = 1;
+
+// Where the map is looking. `z` null means "fit the track", which is what you
+// get until you touch the controls and again after Fit; once set it is an
+// absolute zoom, so the view doesn't drift as new fixes arrive. ox/oy pan the
+// view in screen pixels. Kept outside the draw so the 15 s refresh, and
+// switching Map/Satellite/Plain, don't throw the view away.
+const mapView0 = () => ({ z: null, ox: 0, oy: 0, zEff: null });
+let mapAt = mapView0();
+const resetMapView = () => { mapAt = mapView0(); };
+// True while a drag is in flight: the refresh must not replace the node underfoot.
+let mapDragging = false;
+
+// Zoom by `d` steps, keeping whatever is under (sx, sy) where it is. Panning is
+// a screen offset, so a zoom by a factor k moves it the same way it moves the
+// point: solve s' = s for the new offset and this falls out.
+function mapZoomBy(d, sx, sy, W, H) {
+  const from = mapAt.z == null ? mapAt.zEff : mapAt.z;
+  if (from == null) return false;
+  const to = Math.min(Math.max(Math.round(from) + d, MIN_ZOOM), MAX_ZOOM);
+  if (to === Math.round(from)) return false;        // already at the end of the range
+  const k = 2 ** (to - Math.round(from));
+  mapAt = {
+    z: to,
+    ox: (1 - k) * (sx - W / 2) + k * mapAt.ox,
+    oy: (1 - k) * (sy - H / 2) + k * mapAt.oy,
+    zEff: to,
+  };
+  return true;
+}
 
 // Web Mercator, in pixels at a given zoom.
 const mercX = (lon, z) => ((lon + 180) / 360) * TILE * 2 ** z;
@@ -1886,8 +1920,8 @@ function fitZoom(fixes, w, h, pad) {
 function tileLayer(tpl, z, left, top, w, h) {
   const g = svg('g', { class: 'map-tiles' });
   const n = 2 ** z;
-  const x0 = Math.floor(left / TILE), x1 = Math.floor((left + w) / TILE);
-  const y0 = Math.floor(top / TILE), y1 = Math.floor((top + h) / TILE);
+  const x0 = Math.floor(left / TILE) - OVERSCAN, x1 = Math.floor((left + w) / TILE) + OVERSCAN;
+  const y0 = Math.floor(top / TILE) - OVERSCAN, y1 = Math.floor((top + h) / TILE) + OVERSCAN;
   const subs = ['a', 'b', 'c'];
   let i = 0;
   for (let ty = y0; ty <= y1; ty++) {
@@ -1913,12 +1947,17 @@ function tiledMap(container, opts, fixes) {
   const W = Math.max(container.clientWidth, 280);
   const H = Math.max(Math.min(Math.round(W * 0.62), 520), 240);
   const last = fixes[fixes.length - 1];
-  const z = fitZoom(fixes, W, H, Math.max(last.accuracy || 0, 20));
+  // Fit the track, unless this browser has zoomed: then an absolute zoom, so
+  // new fixes arriving don't shift the view out from under you.
+  const z = mapAt.z == null
+    ? fitZoom(fixes, W, H, Math.max(last.accuracy || 0, 20))
+    : Math.min(Math.max(mapAt.z, MIN_ZOOM), MAX_ZOOM);
+  mapAt.zEff = z;
   const px = fixes.map((f) => ({ ...f, px: mercX(f.lon, z), py: mercY(f.lat, z) }));
   const end = px[px.length - 1];   // the latest fix, projected
   const xs = px.map((p) => p.px), ys = px.map((p) => p.py);
-  const left = (Math.min(...xs) + Math.max(...xs)) / 2 - W / 2;
-  const top = (Math.min(...ys) + Math.max(...ys)) / 2 - H / 2;
+  const left = (Math.min(...xs) + Math.max(...xs)) / 2 - W / 2 - mapAt.ox;
+  const top = (Math.min(...ys) + Math.max(...ys)) / 2 - H / 2 - mapAt.oy;
   const X = (p) => p.px - left;
   const Y = (p) => p.py - top;
   const mPerPx = mercMetres(last.lat, z);
@@ -1972,11 +2011,22 @@ function tiledMap(container, opts, fixes) {
   }
 
   trackHover(root, px, X, Y, W, H);
+  mapControls(container, root, W, H, z);
 }
 
 function trackMap(container, opts) {
   const { track, host } = opts;
   const fixes = (track && track.fixes) || [];
+  // The 15 s refresh must not pull the map out from under a drag.
+  if (mapDragging) return;
+  // How the controls redraw after a zoom or a pan: same data, new view.
+  container.redrawMap = () => trackMap(container, opts);
+  // A redraw throws away the node that had focus, so zooming from the keyboard
+  // would work exactly once. Remember what was focused and put it back.
+  const active = document.activeElement;
+  container.refocus = container.contains(active)
+    ? (active.closest('.map-zoom') ? active.getAttribute('aria-label') : 'map')
+    : null;
   container.replaceChildren();
   if (!fixes.length) {
     container.append(h('p', { class: 'muted', text: opts.empty || 'No GPS fixes in this range.' }));
@@ -1999,10 +2049,18 @@ function trackMap(container, opts) {
   const span = Math.max(x1 - x0, y1 - y0, 20);
   const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
   const iw = W - 2 * M, ih = H - 2 * M;
-  // One scale for both axes, so the route isn't stretched.
-  const scale = Math.min(iw, ih) / (span * 1.08);
-  const X = (m) => W / 2 + (m - cx) * scale;
-  const Y = (m) => H / 2 - (m - cy) * scale;   // north is up
+  // One scale for both axes, so the route isn't stretched. Untouched, the view
+  // fits the track exactly as it always has; once zoomed, the scale comes from
+  // the same zoom levels the tiled map uses, so switching backdrop keeps the
+  // view you were looking at.
+  const fitScale = Math.min(iw, ih) / (span * 1.08);
+  const zOf = (sc) => Math.log2(156543.03392 * Math.cos((last.lat * Math.PI) / 180) * sc);
+  mapAt.zEff = mapAt.z == null ? zOf(fitScale) : mapAt.z;
+  const scale = mapAt.z == null
+    ? fitScale
+    : 1 / mercMetres(last.lat, Math.min(Math.max(mapAt.z, MIN_ZOOM), MAX_ZOOM));
+  const X = (m) => W / 2 + (m - cx) * scale + mapAt.ox;
+  const Y = (m) => H / 2 - (m - cy) * scale + mapAt.oy;   // north is up
 
   const root = svg('svg', {
     viewBox: `0 0 ${W} ${H}`, width: W, height: H, tabindex: 0, role: 'img', class: 'track',
@@ -2010,13 +2068,16 @@ function trackMap(container, opts) {
   });
   container.append(root);
 
-  // grid, labelled in metres from the middle of the view
-  const step = gridStep(span);
+  // Grid and scale bar follow what is actually in view, not the extent of the
+  // track: zoomed in, a grid spaced for the whole route would be off the edges.
+  const mAtX = (x) => cx + (x - W / 2 - mapAt.ox) / scale;
+  const mAtY = (y) => cy + (H / 2 + mapAt.oy - y) / scale;
+  const step = gridStep(Math.min(W - 2 * M, H - 2 * M) / scale);
   const grid = svg('g', { class: 'map-grid' });
-  for (let m = Math.ceil((cx - span / 2) / step) * step; m <= cx + span / 2; m += step) {
+  for (let m = Math.ceil(mAtX(M) / step) * step; m <= mAtX(W - M); m += step) {
     grid.append(svg('line', { class: 'grid', x1: X(m), x2: X(m), y1: M, y2: H - M }));
   }
-  for (let m = Math.ceil((cy - span / 2) / step) * step; m <= cy + span / 2; m += step) {
+  for (let m = Math.ceil(mAtY(H - M) / step) * step; m <= mAtY(M); m += step) {
     grid.append(svg('line', { class: 'grid', x1: M, x2: W - M, y1: Y(m), y2: Y(m) }));
   }
   root.append(grid);
@@ -2043,7 +2104,7 @@ function trackMap(container, opts) {
   }
 
   // scale bar, north arrow
-  const barMetres = gridStep(span / 2);
+  const barMetres = gridStep((W / 4) / scale);
   const barPx = barMetres * scale;
   const by = H - 14;
   root.append(svg('line', { class: 'map-scale', x1: M, x2: M + barPx, y1: by, y2: by }));
@@ -2057,6 +2118,119 @@ function trackMap(container, opts) {
   root.append(north);
 
   trackHover(root, pts, (p) => X(p.mx), (p) => Y(p.my), W, H);
+  mapControls(container, root, W, H, mapAt.zEff);
+}
+
+// Zoom and pan, on whichever backdrop is showing. The buttons are the whole
+// feature on their own -- drag, wheel and the keys are shortcuts for people who
+// expect a map to behave like one. Nothing here fetches: it redraws from the
+// track already loaded, and only the tiled backdrop then asks for new squares.
+function mapControls(container, root, W, H, z) {
+  const redraw = () => container.redrawMap && container.redrawMap();
+  const zoomBy = (d, sx = W / 2, sy = H / 2) => {
+    if (mapZoomBy(d, sx, sy, W, H)) redraw();
+  };
+  // Where a pointer is in the map's own coordinates, whatever the page zoom or
+  // the width the SVG was scaled to.
+  const at = (e) => {
+    const r = root.getBoundingClientRect();
+    return [((e.clientX - r.left) / r.width) * W, ((e.clientY - r.top) / r.height) * H];
+  };
+
+  const fitted = mapAt.z == null && !mapAt.ox && !mapAt.oy;
+  const btn = (label, title, on, disabled) => {
+    const b = h('button', { type: 'button', class: 'btn btn-quiet', text: label,
+      title, 'aria-label': title, onclick: on });
+    if (disabled) b.disabled = true;
+    return b;
+  };
+  container.append(h('div', { class: 'map-zoom' },
+    btn('\u2212', 'Zoom out', () => zoomBy(-1), Math.round(z) <= MIN_ZOOM),
+    btn('+', 'Zoom in', () => zoomBy(1), Math.round(z) >= MAX_ZOOM),
+    btn('Fit', 'Fit the whole track', () => { resetMapView(); redraw(); }, fitted)));
+
+  // Drag to pan. The whole picture is shifted with a transform while the
+  // pointer is down -- no redraw, so no tile request per mouse-move -- and the
+  // move is committed to the view when it is let go.
+  let from = null;
+  root.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    from = at(e);
+    mapDragging = true;
+    root.classList.add('dragging');
+    $('#tooltip').hidden = true;
+    root.setPointerCapture(e.pointerId);
+  });
+  root.addEventListener('pointermove', (e) => {
+    if (!from) return;
+    const [x, y] = at(e);
+    root.style.transform = `translate(${((x - from[0]) / W) * 100}%, ${((y - from[1]) / H) * 100}%)`;
+  });
+  const drop = (e) => {
+    if (!from) return;
+    const [x, y] = at(e);
+    const [dx, dy] = [x - from[0], y - from[1]];
+    from = null;
+    mapDragging = false;
+    root.classList.remove('dragging');
+    root.style.transform = '';
+    if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+      // Panning past the track in every direction is just getting lost: allow a
+      // viewport of slack around it and no more.
+      mapAt.ox = Math.min(Math.max(mapAt.ox + dx, -2 * W), 2 * W);
+      mapAt.oy = Math.min(Math.max(mapAt.oy + dy, -2 * H), 2 * H);
+      if (mapAt.z == null) mapAt.z = Math.round(z);   // panning pins the zoom too
+      redraw();
+    }
+  };
+  root.addEventListener('pointerup', drop);
+  root.addEventListener('pointercancel', drop);
+
+  // Wheel zooms only with ctrl (or cmd) held, so rolling down the dashboard
+  // over the map scrolls the page instead of diving into the ground.
+  root.addEventListener('wheel', (e) => {
+    if (!(e.ctrlKey || e.metaKey)) {
+      const hint = container.querySelector('.map-hint');
+      if (hint) {
+        hint.classList.add('show');
+        clearTimeout(hint.timer);
+        hint.timer = setTimeout(() => hint.classList.remove('show'), 1600);
+      }
+      return;
+    }
+    e.preventDefault();
+    const [x, y] = at(e);
+    zoomBy(e.deltaY < 0 ? 1 : -1, x, y);
+  }, { passive: false });
+  root.addEventListener('dblclick', (e) => { const [x, y] = at(e); zoomBy(1, x, y); });
+
+  // The map already takes focus for the tooltip; give it the usual keys too.
+  root.addEventListener('keydown', (e) => {
+    const step = 40;
+    const keys = { ArrowLeft: [step, 0], ArrowRight: [-step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] };
+    if (e.key === '+' || e.key === '=') zoomBy(1);
+    else if (e.key === '-' || e.key === '_') zoomBy(-1);
+    else if (e.key === '0') { resetMapView(); redraw(); }
+    else if (keys[e.key]) {
+      if (mapAt.z == null) mapAt.z = Math.round(z);
+      mapAt.ox += keys[e.key][0];
+      mapAt.oy += keys[e.key][1];
+      redraw();
+    } else return;
+    e.preventDefault();
+  });
+
+  container.append(h('div', { class: 'map-hint', text: 'Hold Ctrl (or \u2318) and scroll to zoom' }));
+
+  if (container.refocus) {
+    const back = container.refocus === 'map'
+      ? root
+      : container.querySelector(`.map-zoom button[aria-label="${container.refocus}"]`);
+    // A disabled button can't take it back: the map itself is the next best home.
+    if (back && !back.disabled) back.focus({ preventScroll: true });
+    else root.focus({ preventScroll: true });
+    container.refocus = null;
+  }
 }
 
 // Hover (or tap): the nearest fix, with its time, position, speed and accuracy.
@@ -2072,6 +2246,7 @@ function trackHover(root, pts, X, Y, W, H) {
   }, null);
 
   function show(e) {
+    if (mapDragging) return;   // panning, not pointing at a fix
     const box = root.getBoundingClientRect();
     const px = ((e.clientX - box.left) / box.width) * W;
     const py = ((e.clientY - box.top) / box.height) * H;

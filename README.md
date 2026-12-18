@@ -216,6 +216,15 @@ remembered in your browser, and **Plain** asks every tile host for nothing at al
 fresh page load. With neither setting the switch isn't there, because there is nothing to switch to.
 Each layer carries its own attribution, shown on the map while that layer is up.
 
+**Zoom and pan** work on every backdrop, Plain included: the **−**, **+** and **Fit** buttons on the
+map, drag to pan, double-click to zoom in, and `+` / `-` / `0` / arrow keys when the map has focus.
+Scrolling the wheel over the map scrolls the page as usual - hold **Ctrl** (or **⌘**) while scrolling
+to zoom instead, so a map never swallows the page. The view is kept across the 15-second refresh and
+when you switch backdrop, and **Fit** (or `0`) returns to the whole track; changing host or time
+range refits on its own. Zooming redraws from the track already loaded - only the tiled backdrops
+then ask for new squares, and Plain still asks for nothing. On a touch screen a horizontal drag pans
+and a vertical one scrolls the page, so use the buttons there.
+
 Setting either adds **only** that origin to the page's `img-src`; nothing else about the
 Content-Security-Policy changes, and a URL that isn't a plain `http(s)` template with `{z}/{x}/{y}`
 in it is refused and logged. It also relaxes `Referrer-Policy` from `same-origin` to
