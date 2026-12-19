@@ -280,7 +280,7 @@ class Store:
                 host TEXT PRIMARY KEY, received_at REAL NOT NULL, data TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value REAL NOT NULL);
-            CREATE TABLE IF NOT EXISTS host_prefs (name TEXT PRIMARY KEY, docker INTEGER, gpu INTEGER);
+            CREATE TABLE IF NOT EXISTS host_prefs (name TEXT PRIMARY KEY, docker INTEGER, gpu INTEGER, graph INTEGER);
             CREATE TABLE IF NOT EXISTS load_snapshots (
                 host TEXT NOT NULL, slot INTEGER NOT NULL, ts REAL NOT NULL,
                 load REAL NOT NULL, data BLOB NOT NULL,
@@ -343,8 +343,10 @@ class Store:
             for m in METRICS:
                 if m not in existing:
                     self._db.execute(f"ALTER TABLE {table} ADD COLUMN {m} REAL")
-        if "gpu" not in {row[1] for row in self._db.execute("PRAGMA table_info(host_prefs)")}:
-            self._db.execute("ALTER TABLE host_prefs ADD COLUMN gpu INTEGER")
+        pref_cols = {row[1] for row in self._db.execute("PRAGMA table_info(host_prefs)")}
+        for col in ("gpu", "graph"):
+            if col not in pref_cols:
+                self._db.execute(f"ALTER TABLE host_prefs ADD COLUMN {col} INTEGER")
         self._db.commit()
 
         self.states: dict[str, HostState] = {}
@@ -399,6 +401,20 @@ class Store:
                 self.on_sample(host, prev, data)
             except Exception:
                 log.exception("sample hook failed")
+
+    # -- which hosts the overview's fleet load graph shows by default ---------
+
+    def graph_prefs(self) -> dict[str, bool]:
+        """host -> whether the fleet load graph shows it by default. Hosts never chosen aren't listed (shown)."""
+        with self._lock:
+            return {n: bool(g) for n, g in self._db.execute("SELECT name, graph FROM host_prefs WHERE graph IS NOT NULL")}
+
+    def set_graph_hosts(self, shown: set[str], known: list[str]) -> None:
+        """Make exactly `shown` the default for the graph; every other known host is hidden by default."""
+        with self._lock, self._db:
+            for name in known:
+                self._db.execute("INSERT INTO host_prefs (name, graph) VALUES (?, ?) "
+                                 "ON CONFLICT(name) DO UPDATE SET graph = excluded.graph", (name, int(name in shown)))
 
     # -- phone readings: stored once each, never averaged ---------------------
 
@@ -1225,6 +1241,25 @@ class Store:
                 })
             hosts[host] = score
         return {"window_hours": hours, "peak_days": peak_days, "hosts": hosts}
+
+    def fleet_load(self, hours: float, points: int = 240) -> dict:
+        """Every host's overall load over the last `hours`, about `points` averaged points each.
+
+        Scored per 5-minute slot exactly like the Load meters and the load peaks chart
+        (see load_of), then averaged into wider buckets for long ranges.
+        """
+        hours = min(max(hours, 1.0), 30 * 24.0)
+        bucket = max(hours * 3600 / points, SLOT)
+        hosts = {}
+        for host, slots in self._load_slots(time.time() - hours * 3600).items():
+            acc: dict[float, list] = {}
+            for t, load, _parts, _values in slots:
+                a = acc.setdefault(int(t // bucket) * bucket, [0.0, 0])
+                a[0] += load
+                a[1] += 1
+            ts = sorted(acc)
+            hosts[host] = {"t": ts, "load": [round(acc[t][0] / acc[t][1], 1) for t in ts]}
+        return {"hours": hours, "bucket": bucket, "hosts": hosts}
 
     def load_week(self, host: str, days: float = PEAK_DAYS, peaks: int = 5) -> dict:
         """One host's load per 5-minute slot, its 1% high, and its busiest

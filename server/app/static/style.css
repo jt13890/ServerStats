@@ -591,3 +591,13 @@ td .meter { grid-template-columns: 1fr 52px; }
 .abn-mute-buttons .btn[aria-pressed="true"] { border-color: var(--muted); }
 .abn-resolved { font-size: 13px; display: inline-flex; gap: 6px; align-items: center; }
 .abn-flag { margin-left: 6px; font-size: 12px; font-weight: 600; color: var(--warning-ink); background: var(--warning-bg); padding: 1px 6px; border-radius: 10px; }
+
+/* Fleet load graph on the overview */
+.fleet-card { margin-bottom: 16px; }
+.fleet-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.fleet-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 14px; font: inherit; font-size: 13px;
+  color: var(--ink); background: transparent; border: 1px solid var(--muted); cursor: pointer; }
+.fleet-chip[aria-pressed="false"] { opacity: .5; }
+.fleet-chip[aria-pressed="false"] .key { background: transparent; border: 1px solid var(--c); }
+.fleet-chip:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
+.fleet-foot { display: flex; align-items: center; gap: 12px; margin-top: 8px; font-size: 13px; }

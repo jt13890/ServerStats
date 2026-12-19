@@ -501,6 +501,37 @@ async def get_trends(request: Request):
     return trends
 
 
+@app.get("/api/fleet-load")
+async def get_fleet_load(request: Request, hours: float = 24.0):
+    """Overall load over time for every host (the overview graph), and which hosts it shows by default."""
+    store = request.app.state.store
+    names = sorted((h.name for h in all_hosts(request.app)), key=lambda n: (n.lower(), n))
+    data = store.fleet_load(hours)
+    data["hosts"] = {k: v for k, v in data["hosts"].items() if k in names}
+    prefs = store.graph_prefs()
+    data["names"] = names
+    data["default"] = [n for n in names if prefs.get(n, True)]
+    return data
+
+
+@app.post("/api/fleet-graph")
+async def set_fleet_graph(request: Request):
+    """Choose which hosts the overview's load graph shows by default (everything else starts hidden there)."""
+    _require_action_header(request)
+    known = [h.name for h in all_hosts(request.app)]
+    try:
+        shown = (await request.json())["hosts"]
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(400, 'expected {"hosts": ["name", ...]}')
+    if not isinstance(shown, list) or not all(isinstance(n, str) for n in shown):
+        raise HTTPException(400, 'expected {"hosts": ["name", ...]}')
+    unknown = sorted(set(shown) - set(known))
+    if unknown:
+        raise HTTPException(400, f"unknown host(s): {', '.join(unknown[:5])}")
+    request.app.state.store.set_graph_hosts(set(shown), known)
+    return {"ok": True, "default": [n for n in known if n in set(shown)]}
+
+
 def _require_action_header(request: Request) -> None:
     if request.headers.get(ACTION_HEADER) != "1":
         raise HTTPException(403, f"missing {ACTION_HEADER} header")

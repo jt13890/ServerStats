@@ -38,6 +38,26 @@
         <span id="update-all-note" class="muted update-note"></span>
         <button id="update-all" class="btn" type="button" hidden></button>
       </div>
+      <div class="card fleet-card" id="fleet-card" hidden>
+        <div class="proc-head">
+          <h2>Load <span class="muted">all servers</span></h2>
+          <span class="spacer"></span>
+          <div class="seg" role="radiogroup" aria-label="Load range" id="fleet-range">
+            <button type="button" role="radio" data-hours="6" aria-label="6 hours">6h</button>
+            <button type="button" role="radio" data-hours="24" aria-label="24 hours">24h</button>
+            <button type="button" role="radio" data-hours="72" aria-label="3 days">3d</button>
+            <button type="button" role="radio" data-hours="168" aria-label="7 days">7d</button>
+            <button type="button" role="radio" data-hours="720" aria-label="30 days">30d</button>
+          </div>
+        </div>
+        <div id="fleet-chips" class="fleet-chips" role="group" aria-label="Servers shown in the graph"></div>
+        <div class="chart" id="chart-fleet"></div>
+        <div class="fleet-foot">
+          <span id="fleet-note" class="muted"></span>
+          <span class="spacer"></span>
+          <button id="fleet-save" class="btn" type="button" hidden>Show these by default</button>
+        </div>
+      </div>
       <div id="host-grid" class="host-grid"></div>
       <div id="empty" class="empty" hidden>
         <h2>No hosts configured yet</h2>

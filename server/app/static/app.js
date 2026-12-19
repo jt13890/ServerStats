@@ -433,8 +433,71 @@ function renderOverview() {
     };
   }
 
+  // -- load of every server, in one graph --------------------------------------------
+  // The chips pick what this view shows; "Show these by default" saves the choice on the
+  // server, so it's what every browser starts with (new servers start shown).
+  const fleet = { hours: loadPref('fleetHours', 24), data: null, shown: new Set(), saved: new Set(), known: new Set() };
+  const sameSet = (a, b) => a.size === b.size && [...a].every((x) => b.has(x));
+  async function loadFleet() {
+    const data = await api(`/api/fleet-load?hours=${fleet.hours}`);
+    if (!document.body.contains(grid)) return;
+    fleet.data = data;
+    fleet.saved = new Set(data.default);
+    for (const n of data.names) {
+      if (!fleet.known.has(n) && fleet.saved.has(n)) fleet.shown.add(n); // first sight: the saved default
+      fleet.known.add(n);
+    }
+    for (const n of [...fleet.shown]) if (!data.names.includes(n)) fleet.shown.delete(n);
+    drawFleet();
+  }
+  function drawFleet() {
+    const data = fleet.data;
+    if (!data || !document.body.contains(grid)) return;
+    $('#fleet-card').hidden = !data.names.length;
+    document.querySelectorAll('#fleet-range button').forEach((b) => b.setAttribute('aria-checked', String(+b.dataset.hours === fleet.hours)));
+    $('#fleet-chips').replaceChildren(...data.names.map((n, i) => h('button', {
+      class: `fleet-chip c${(i % 8) + 1}`, type: 'button', 'aria-pressed': String(fleet.shown.has(n)),
+      onclick: () => { if (fleet.shown.has(n)) fleet.shown.delete(n); else fleet.shown.add(n); drawFleet(); },
+    }, h('span', { class: 'key' }), n)));
+    const x1 = serverNow();
+    const series = data.names.map((n, i) => ({ n, slot: (i % 8) + 1 })).filter((s) => fleet.shown.has(s.n)).map((s) => {
+      const hs = data.hosts[s.n];
+      return { label: s.n, slot: s.slot, points: hs ? hs.t.map((t, k) => ({ t, v: hs.load[k] })) : [] };
+    });
+    lineChart($('#chart-fleet'), {
+      title: 'Load of every server', series, x0: x1 - data.hours * 3600, x1, yMax: 100, fmt: fmtPct,
+      minGap: data.bucket * 3, empty: 'No servers selected',
+      tipTime: (t) => fmtClock(t, data.hours > 24),
+    });
+    const changed = !sameSet(fleet.shown, fleet.saved);
+    $('#fleet-save').hidden = !changed;
+    $('#fleet-note').textContent = changed ? 'Not what new visitors see yet.'
+      : `Overall load: CPU, memory and disk I/O combined, averaged per ${fmtDuration(data.bucket)}.`;
+  }
+  $('#fleet-save').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await apiPost('/api/fleet-graph', { hosts: [...fleet.shown] });
+      fleet.saved = new Set(fleet.shown);
+      drawFleet();
+      $('#fleet-note').textContent = 'Saved: these servers show in the graph by default.';
+    } catch (err) {
+      $('#fleet-note').textContent = `Couldn't save that: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.querySelectorAll('#fleet-range button').forEach((b) => b.addEventListener('click', () => {
+    fleet.hours = +b.dataset.hours;
+    savePref('fleetHours', fleet.hours);
+    loadFleet().catch(() => {});
+  }));
+  window.addEventListener('resize', () => drawFleet());
+
   every(5000, async () => { await refreshHosts(); draw(); });
   every(30000, async () => { trends = await api('/api/trends'); draw(); });
+  every(60000, loadFleet);
 }
 
 function updateCard(card, host, trend = {}) {
@@ -1225,7 +1288,7 @@ function renderDetail(name) {
     $('#abn-mutes').replaceChildren(...abn.kinds.map((k) => {
       const muted = abn.muted.includes(k);
       return h('button', {
-        class: 'btn btn-quiet', type: 'button', 'aria-pressed': String(muted),
+        class: 'btn', type: 'button', 'aria-pressed': String(muted),
         text: `${muted ? 'Unmute' : 'Mute'} ${ABN_LABEL[k]}`,
         onclick: async (e) => {
           e.currentTarget.disabled = true;
@@ -2647,7 +2710,7 @@ function lineChart(container, opts) {
         h('span', { text: p && p.extra ? `${s.label} · ${p.extra}` : s.label })));
     });
     tip.replaceChildren(h('div', { class: 'tt-time', text: opts.tipTime ? opts.tipTime(t) : fmtClock(t, false) }), ...rows,
-      opts.onPick ? h('div', { class: 'tt-hint', text: 'Click to see what was running' }) : null);
+      ...(opts.onPick ? [h('div', { class: 'tt-hint', text: 'Click to see what was running' })] : []));
     tip.hidden = false;
     const rect = root.getBoundingClientRect();
     if (clientX == null) {
