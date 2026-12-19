@@ -47,7 +47,7 @@ IS_WINDOWS = sys.platform == "win32"
 if not IS_WINDOWS:
     import pwd
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 
 if IS_WINDOWS:
     CLK_TCK = 10000000  # Windows process times are 100 ns FILETIME ticks
@@ -2385,6 +2385,194 @@ def _docker_delta(before, after, elapsed, mem_total):
     return {"containers": out, "volumes": volumes, "disk_at": disk.get("at")}
 
 
+# -- abnormalities ---------------------------------------------------------------
+#
+# Things that are wrong or odd on a host, which the dashboard lists on the host's
+# Abnormalities card: network links that dropped, a battery running low, failed
+# systemd units, and errors that keep showing up in the journal. The agent only
+# reports raw facts; the server decides what counts as abnormal (and what the
+# person has muted). Counters (link changes) are sent as they are, so a link that
+# dropped and came back between two reports still shows. Linux only.
+
+ABN_LOOK_EVERY = 60       # seconds between journalctl / systemctl runs
+ABN_MAX_ENTRIES = 1000    # journal entries read per look
+ABN_MAX_GROUPS = 40       # distinct (unit, message) groups reported per look
+ABN_RUN_TIMEOUT = 15
+_ABN_NUMBERS = re.compile(r"0x[0-9a-fA-F]+|\b[0-9a-fA-F]{8,}\b|\d+")
+
+
+def _abn_run(cmd):
+    """(returncode, stdout, stderr) of a short command, or None where it can't run."""
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                             env=dict(os.environ, LC_ALL="C", SYSTEMD_COLORS="0", SYSTEMD_PAGER=""))
+    except OSError:
+        return None
+    try:
+        out, err = p.communicate(timeout=ABN_RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        return None
+    return p.returncode, out or "", err or ""
+
+
+def _abn_text(path):
+    try:
+        return _read(path).strip()
+    except OSError:
+        return ""
+
+
+def _abn_net():
+    """Physical network interfaces: operstate and the kernel's count of carrier changes."""
+    root = "/sys/class/net"
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return None
+    out = []
+    for name in names:
+        d = os.path.join(root, name)
+        if not os.path.exists(os.path.join(d, "device")):  # bridges, veth, tunnels and lo have none
+            continue
+        changes = _abn_text(os.path.join(d, "carrier_changes"))
+        if not changes.isdigit():
+            up, down = _abn_text(os.path.join(d, "carrier_up_count")), _abn_text(os.path.join(d, "carrier_down_count"))
+            changes = str(int(up) + int(down)) if up.isdigit() and down.isdigit() else ""
+        out.append({"iface": name, "state": _abn_text(os.path.join(d, "operstate")) or "unknown",
+                    "changes": int(changes) if changes.isdigit() else None})
+        if len(out) >= 32:
+            break
+    return out
+
+
+def _abn_batteries():
+    """The machine's own batteries (not a wireless mouse's): charge and what it's doing."""
+    root = "/sys/class/power_supply"
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return None
+    out = []
+    for name in names:
+        d = os.path.join(root, name)
+        if _abn_text(os.path.join(d, "type")) != "Battery" or _abn_text(os.path.join(d, "scope")) == "Device":
+            continue
+        cap = _abn_text(os.path.join(d, "capacity"))
+        if cap.isdigit():
+            out.append({"name": name, "percent": min(int(cap), 100), "status": _abn_text(os.path.join(d, "status"))})
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _abn_failed_units():
+    """Failed systemd units, or None where systemd isn't there to ask."""
+    res = _abn_run(["systemctl", "list-units", "--state=failed", "--no-legend", "--plain", "--no-pager"])
+    if res is None or res[0] != 0:
+        return None
+    units = []
+    for line in res[1].splitlines():
+        parts = line.split(None, 4)
+        if parts and "." in parts[0]:
+            units.append({"unit": parts[0], "desc": parts[4] if len(parts) > 4 else ""})
+    return units[:40]
+
+
+def _abn_signature(message):
+    """A message with its numbers, addresses and ids blanked, so repeats of it group together."""
+    return _ABN_NUMBERS.sub("#", message.strip())[:160]
+
+
+def _abn_journal(since):
+    """Journal errors since `since`, grouped by unit and message.
+
+    Returns {"available": bool, "groups": [...]}, or None when there is no journalctl.
+    "available" is False when this user can't read the system journal (it needs to be
+    in the systemd-journal group; the installer sets that up).
+    """
+    res = _abn_run(["journalctl", "-p", "err", "-o", "json", "--no-pager", "-q",
+                    "--since", "@%d" % since, "-n", str(ABN_MAX_ENTRIES)])
+    if res is None:
+        return None
+    rc, out, err = res
+    if rc != 0 or "not seeing messages from other users" in err:
+        return {"available": False, "groups": []}
+    groups = collections.OrderedDict()
+    for line in out.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        msg = e.get("MESSAGE")
+        if not isinstance(e, dict) or not isinstance(msg, str):
+            continue
+        unit = e.get("_SYSTEMD_UNIT") or e.get("SYSLOG_IDENTIFIER") or e.get("_COMM") or "unknown"
+        if e.get("_TRANSPORT") == "kernel":
+            unit = "kernel"
+        sig = _abn_signature(msg)
+        try:
+            t = int(e.get("__REALTIME_TIMESTAMP")) / 1e6
+        except (TypeError, ValueError):
+            t = time.time()
+        try:
+            prio = int(e.get("PRIORITY"))
+        except (TypeError, ValueError):
+            prio = 3
+        g = groups.get((unit, sig))
+        if g is None:
+            if len(groups) >= ABN_MAX_GROUPS:
+                continue
+            groups[(unit, sig)] = {"unit": unit, "sig": sig, "msg": msg[:300], "count": 1,
+                                   "first": t, "last": t, "prio": prio}
+        else:
+            g["count"] += 1
+            g["first"], g["last"], g["prio"] = min(g["first"], t), max(g["last"], t), min(g["prio"], prio)
+    return {"available": True, "groups": list(groups.values())}
+
+
+class _Abnormal(object):
+    """Collects the abnormalities section of a report.
+
+    Network links and batteries are cheap sysfs reads, taken every report. Failed
+    units and the journal run a program, so they're looked at once a minute. The
+    journal is event data: what a look finds goes out in exactly one report, and the
+    server adds it up. That only makes sense for a long-running agent, so SSH
+    `--once` samples (which would report the same errors again on every poll) leave
+    the journal out; `follow_journal` is switched on by agent mode.
+    """
+
+    def __init__(self):
+        self.follow_journal = False
+        self._at = 0.0
+        self._since = None
+        self._failed = None
+        self._journal = None
+
+    def report(self):
+        if IS_WINDOWS or IS_ANDROID:
+            return None
+        now = time.time()
+        if now - self._at >= ABN_LOOK_EVERY:
+            self._failed = _abn_failed_units()
+            if self.follow_journal:
+                since = self._since if self._since is not None else now - 120
+                self._journal = _abn_journal(int(since))
+                if self._journal is not None and self._journal.get("available"):
+                    self._since = now   # only move on once the journal was actually read
+            self._at = now
+        out = {"net": _abn_net(), "batteries": _abn_batteries(), "failed_units": self._failed}
+        if self._journal is not None:
+            out["journal"] = self._journal
+            # What was found is sent once; an unreadable journal keeps being reported as such.
+            self._journal = None if self._journal.get("available") else self._journal
+        return out
+
+
+_ABNORMAL = _Abnormal()
+
+
 def _snapshot():
     cpus, btime = _cpu_times()
     return {
@@ -2498,6 +2686,7 @@ def collect(sample_seconds=1.0, max_procs=500, prev=None):
         "gpu": gpu,
         "gpu_ctl": _GPU.status(),
         "temps": temps,
+        "abnormal": _ABNORMAL.report(),
         "net": {
             "rx_rate": max(rx1 - rx0, 0) / elapsed,
             "tx_rate": max(tx1 - tx0, 0) / elapsed,
@@ -3699,6 +3888,7 @@ def run_agent(args, argv):
     failures = 0
     snapshot = None
     can_update = updates_enabled()
+    _ABNORMAL.follow_journal = True   # a long-running agent reports journal errors once each
     if IS_ANDROID:
         # GPS runs at its own cadence on its own thread, and battery/cellular on
         # a second one, so a Termux:API call that takes seconds (or hangs until

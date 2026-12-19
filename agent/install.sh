@@ -358,6 +358,11 @@ SystemCallArchitectures=native
 WantedBy=multi-user.target
 EOF
     rm -rf "$DROPIN_DIR"   # older installs gave the agent the docker group here
+    # Read-only access to the system journal, so the dashboard's Abnormalities card
+    # can list errors that keep repeating. This group can read logs, nothing more.
+    if group_exists systemd-journal; then
+        sed -i '/^Group=serverstats-agent$/a SupplementaryGroups=systemd-journal' "$UNIT"
+    fi
 
     if [ "$HELPER" -eq 1 ]; then
         cat > "$HELPER_UNIT" <<'EOF'

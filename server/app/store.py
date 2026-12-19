@@ -90,6 +90,16 @@ PHONE_ROW_BYTES = {"gps_fixes": 112, "battery_readings": 88, "cellular_readings"
 # never by more than this (the same limit the backfill endpoint uses).
 MAX_CLOCK_OFFSET = 86400
 
+# Abnormalities (see Store._record_abnormal). Each kind can be muted per host: muted
+# ones are still recorded and listed, but don't count towards the host's warning badge.
+ABN_KINDS = ("journal", "units", "network", "battery")
+ABN_JOURNAL_WINDOW = 3600     # a journal error counts as current for this long after it was last seen
+ABN_JOURNAL_REPEATS = 3       # seen this many times, it's a repeated error rather than a one-off
+ABN_BATTERY_LOW = 20          # percent, while discharging
+ABN_BATTERY_CRITICAL = 10
+ABN_KEEP_DAYS = 30            # resolved items and old journal errors are forgotten after this
+ABN_ACCESS_KEY = "!access"    # the journal row that says the agent can't read the journal
+
 TIERS = (("history", 0, None), ("history_5m", 300, "m5"), ("history_1h", 3600, "h1"))
 log = logging.getLogger("serverstats")
 
@@ -313,6 +323,18 @@ class Store:
                 PRIMARY KEY (host, rid)
             );
             CREATE INDEX IF NOT EXISTS cellular_host_ts ON cellular_readings (host, ts);
+            -- Things that are wrong or odd on a host: one row per thing, with how often
+            -- and when. `active` is whether it's still the case (a failed unit that was
+            -- fixed, a battery that's charged again). Journal errors are current by recency.
+            CREATE TABLE IF NOT EXISTS abnormalities (
+                host TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, severity TEXT NOT NULL,
+                title TEXT NOT NULL, detail TEXT, count INTEGER NOT NULL DEFAULT 1,
+                first_seen REAL NOT NULL, last_seen REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (host, kind, key)
+            );
+            CREATE TABLE IF NOT EXISTS abnormal_mutes (
+                host TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (host, kind)
+            );
             """
         )
         # Databases from earlier versions lack some metric columns.
@@ -364,6 +386,10 @@ class Store:
             # report is one of every 15 s), so they're placed by them, shifted onto
             # the server's clock - not all stamped with the moment the report arrived.
             self._record_phone(host, data, clock_offset(now, data.get("collected_at")), now)
+            try:
+                self._record_abnormal(host, prev, data, now)
+            except Exception:  # a problem noting abnormalities must never lose the report itself
+                log.exception("recording abnormalities for %s failed", host)
             self._db.execute(
                 "INSERT OR REPLACE INTO latest (host, received_at, data) VALUES (?,?,?)",
                 (host, now, json.dumps(data, separators=(",", ":"))),
@@ -423,6 +449,167 @@ class Store:
                  c.get("dbm"), c.get("level"), c.get("rsrp"), c.get("rsrq"), c.get("sinr")))
             out["cellular"] += cur.rowcount if cur.rowcount > 0 else 0
         return out
+
+    # -- abnormalities: what's wrong or odd on a host --------------------------
+
+    def _abn_event(self, host: str, kind: str, key: str, severity: str, title: str, detail: str,
+                   count: int, first: float, last: float) -> None:
+        """Add `count` occurrences of something that keeps happening (journal errors, link changes)."""
+        self._db.execute(
+            """INSERT INTO abnormalities (host, kind, key, severity, title, detail, count, first_seen, last_seen, active)
+               VALUES (?,?,?,?,?,?,?,?,?,1)
+               ON CONFLICT(host, kind, key) DO UPDATE SET
+                 severity = excluded.severity, title = excluded.title, detail = excluded.detail,
+                 count = count + excluded.count, first_seen = MIN(first_seen, excluded.first_seen),
+                 last_seen = MAX(last_seen, excluded.last_seen), active = 1""",
+            (host, kind, key, severity, title[:200], detail[:400], count, first, last))
+
+    def _abn_state(self, host: str, kind: str, found: dict[str, tuple[str, str, str]], now: float) -> None:
+        """Say which things of a kind are the case right now: key -> (severity, title, detail).
+
+        Things that were the case before and aren't now are marked resolved (kept, so the
+        card can say it happened). One that comes back starts a new episode.
+        """
+        for key, (severity, title, detail) in found.items():
+            self._db.execute(
+                """INSERT INTO abnormalities (host, kind, key, severity, title, detail, count, first_seen, last_seen, active)
+                   VALUES (?,?,?,?,?,?,1,?,?,1)
+                   ON CONFLICT(host, kind, key) DO UPDATE SET
+                     severity = excluded.severity, title = excluded.title, detail = excluded.detail,
+                     count = CASE WHEN active = 1 THEN count + 1 ELSE 1 END,
+                     first_seen = CASE WHEN active = 1 THEN first_seen ELSE excluded.first_seen END,
+                     last_seen = excluded.last_seen, active = 1""",
+                (host, kind, key, severity, title[:200], detail[:400], now, now))
+        keep = list(found)
+        self._db.execute(
+            f"UPDATE abnormalities SET active = 0 WHERE host = ? AND kind = ? AND active = 1"
+            f"{' AND key NOT IN (%s)' % ','.join('?' * len(keep)) if keep else ''}",
+            (host, kind, *keep))
+
+    def _record_abnormal(self, host: str, prev: dict | None, data: dict, now: float) -> None:
+        """Turn what an agent noticed into abnormalities (caller holds the lock).
+
+        Agents send facts, and the decisions are made here: a link that changed state
+        since the last report, a battery that is discharging and low, a unit that has
+        failed, a message that keeps turning up in the journal. Steady conditions that
+        are normal on plenty of machines (a spare network port with no cable, a laptop
+        with no battery) are not abnormalities.
+        """
+        cur = data.get("abnormal") or {}
+        old = (prev or {}).get("abnormal") or {}
+
+        # Network links: the kernel's carrier-change counter catches a link that dropped and
+        # came back between two reports. Without one, a different state is a change.
+        if cur.get("net") is not None:
+            before = {x["iface"]: x for x in old.get("net") or []}
+            for x in cur["net"]:
+                p = before.get(x["iface"])
+                if p is None:
+                    continue  # first time we see this port: just a starting point
+                if x["changes"] is not None and p.get("changes") is not None:
+                    delta = x["changes"] - p["changes"] if x["changes"] >= p["changes"] else x["changes"]  # reboot
+                else:
+                    delta = 1 if x["state"] != p.get("state") else 0
+                if delta <= 0:
+                    continue
+                down = x["state"] in ("down", "lowerlayerdown", "notpresent")
+                self._abn_event(
+                    host, "network", x["iface"], "warning",
+                    f"{x['iface']}: network link {'is down' if down else 'dropped and came back'}",
+                    f"The link changed state {delta} time{'' if delta == 1 else 's'} since the previous report"
+                    f" and is now {x['state']}.", delta, now, now)
+                if not down:
+                    self._db.execute("UPDATE abnormalities SET active = 0 WHERE host = ? AND kind = 'network' AND key = ?",
+                                     (host, x["iface"]))
+            # A link that was marked down and is up again is resolved, whether or not we saw it change.
+            up = [x["iface"] for x in cur["net"] if x["state"] == "up"]
+            if up:
+                self._db.execute(
+                    f"UPDATE abnormalities SET active = 0 WHERE host = ? AND kind = 'network' "
+                    f"AND key IN ({','.join('?' * len(up))})", (host, *up))
+
+        # Batteries: low while discharging. A phone's battery comes in its own section.
+        batteries = cur.get("batteries")
+        phone = data.get("battery")
+        if batteries is not None or phone:
+            low: dict[str, tuple[str, str, str]] = {}
+            readings = [(b["name"], b["percent"], b["status"]) for b in batteries or []]
+            if phone and phone.get("percent") is not None:
+                readings.append(("phone", phone["percent"], phone.get("status") or ""))
+            for name, pct, status in readings:
+                if pct <= ABN_BATTERY_LOW and status.lower() == "discharging":
+                    critical = pct <= ABN_BATTERY_CRITICAL
+                    low[name] = ("critical" if critical else "warning",
+                                 f"Battery {name} is {'critically ' if critical else ''}low ({pct:.0f}%)",
+                                 f"{pct:.0f}% and discharging.")
+            self._abn_state(host, "battery", low, now)
+
+        # Failed systemd units.
+        if cur.get("failed_units") is not None:
+            self._abn_state(host, "units", {
+                u["unit"]: ("error", f"{u['unit']} has failed", u["desc"] or "A systemd unit is in the failed state.")
+                for u in cur["failed_units"]}, now)
+
+        # Journal errors, grouped by unit and message by the agent; counted here.
+        journal = cur.get("journal")
+        if journal is not None:
+            if journal["available"]:
+                self._db.execute("UPDATE abnormalities SET active = 0 WHERE host = ? AND kind = 'journal' AND key = ?",
+                                 (host, ABN_ACCESS_KEY))
+            else:
+                self._abn_state(host, "journal", {ABN_ACCESS_KEY: (
+                    "info", "Can't read the system journal",
+                    "The agent isn't allowed to read it, so journal errors aren't shown. Rerun the installer on "
+                    "this host (it adds the agent to the systemd-journal group).")}, now)
+            for g in journal["groups"]:
+                last = min(g["last"] or now, now)
+                self._abn_event(host, "journal", f"{g['unit']}|{g['sig']}"[:300],
+                                "critical" if g["prio"] <= 2 else "error", g["unit"], g["msg"],
+                                g["count"], min(g["first"] or last, last), last)
+
+    def abnormalities(self, host: str, now: float | None = None) -> dict:
+        """Everything abnormal on a host, newest first, with what's muted.
+
+        `active` is whether it's the case now. `repeated` marks journal errors seen
+        often enough to matter; a one-off error is listed but doesn't raise the badge.
+        `attention` is how many active, unmuted, notable items there are: the number
+        the dashboard shows next to the host.
+        """
+        now = time.time() if now is None else now
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT kind, key, severity, title, detail, count, first_seen, last_seen, active "
+                "FROM abnormalities WHERE host = ? ORDER BY last_seen DESC", (host,)).fetchall()
+            muted = {r[0] for r in self._db.execute("SELECT kind FROM abnormal_mutes WHERE host = ?", (host,))}
+        items, attention = [], 0
+        for kind, key, severity, title, detail, count, first, last, active in rows:
+            is_access = kind == "journal" and key == ABN_ACCESS_KEY
+            current = bool(active) and (kind != "journal" or is_access or now - last < ABN_JOURNAL_WINDOW)
+            repeated = kind == "journal" and not is_access and count >= ABN_JOURNAL_REPEATS
+            notable = kind != "journal" or is_access or repeated
+            if kind == "journal" and not is_access and not repeated:
+                severity = "info"
+            items.append({"kind": kind, "key": key, "severity": severity, "title": title, "detail": detail,
+                          "count": count, "first_seen": first, "last_seen": last, "active": current,
+                          "repeated": repeated, "muted": kind in muted})
+            if current and notable and kind not in muted and severity != "info":
+                attention += 1
+        return {"items": items, "muted": sorted(muted), "attention": attention}
+
+    def abnormal_attention(self, now: float | None = None) -> dict[str, int]:
+        """host -> how many unmuted, active, notable abnormalities, for the overview."""
+        now = time.time() if now is None else now
+        with self._lock:
+            hosts = [r[0] for r in self._db.execute("SELECT DISTINCT host FROM abnormalities")]
+        return {h: n for h in hosts if (n := self.abnormalities(h, now)["attention"])}
+
+    def set_abnormal_mute(self, host: str, kind: str, muted: bool) -> None:
+        """Mute or unmute a kind of abnormality for one host. Muted ones are still recorded."""
+        with self._lock, self._db:
+            if muted:
+                self._db.execute("INSERT OR IGNORE INTO abnormal_mutes (host, kind) VALUES (?, ?)", (host, kind))
+            else:
+                self._db.execute("DELETE FROM abnormal_mutes WHERE host = ? AND kind = ?", (host, kind))
 
     def _record_snapshot(self, host: str, data: dict, m: dict, now: float) -> None:
         """Keep the busiest moment of each 5-minute slot (caller holds the lock)."""
@@ -716,6 +903,8 @@ class Store:
         with self._lock, self._db:
             self._db.execute("DELETE FROM host_prefs WHERE name = ?", (name,))
             self._db.execute("DELETE FROM scans WHERE host = ?", (name,))
+            for table in ("abnormalities", "abnormal_mutes"):
+                self._db.execute(f"DELETE FROM {table} WHERE host = ?", (name,))
             self._db.execute("DELETE FROM meta WHERE key = ?", (f"offline:{name}",))
             for table in ("enrolled", "latest", *ALL_HOST_TABLES):
                 self._db.execute(f"DELETE FROM {table} WHERE {'name' if table == 'enrolled' else 'host'} = ?", (name,))
@@ -738,6 +927,9 @@ class Store:
                 self._db.execute(f"UPDATE {table} SET name = ? WHERE name = ?", (new, old))
             self._db.execute("DELETE FROM scans WHERE host = ?", (new,))
             self._db.execute("UPDATE scans SET host = ? WHERE host = ?", (new, old))
+            for table in ("abnormalities", "abnormal_mutes"):  # settings and findings go with the host
+                self._db.execute(f"DELETE FROM {table} WHERE host = ?", (new,))
+                self._db.execute(f"UPDATE {table} SET host = ? WHERE host = ?", (new, old))
             self._db.execute("DELETE FROM meta WHERE key = ?", (f"offline:{new}",))
             self._db.execute("UPDATE meta SET key = ? WHERE key = ?", (f"offline:{new}", f"offline:{old}"))
             for table in ("latest", *ALL_HOST_TABLES):
@@ -842,6 +1034,14 @@ class Store:
             for (host,) in self._db.execute("SELECT DISTINCT host FROM scans").fetchall():
                 if host not in known_hosts:
                     self._db.execute("DELETE FROM scans WHERE host = ?", (host,))
+            # Abnormalities: forget resolved ones and old journal errors after a while, and
+            # everything (including mutes) for hosts that are gone.
+            self._db.execute("DELETE FROM abnormalities WHERE last_seen < ? AND (active = 0 OR kind = 'journal')",
+                             (now - ABN_KEEP_DAYS * DAY,))
+            for table in ("abnormalities", "abnormal_mutes"):
+                for (host,) in self._db.execute(f"SELECT DISTINCT host FROM {table}").fetchall():
+                    if host not in known_hosts:
+                        self._db.execute(f"DELETE FROM {table} WHERE host = ?", (host,))
 
     def prune_preview(self, days: float, host: str | None = None) -> dict:
         """What prune_older_than(days, host) would delete.

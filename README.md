@@ -16,6 +16,7 @@ A small, self-hosted dashboard for the Linux and Windows machines you run, and f
 - **Zoom**: drag across any history chart to zoom all of them into that span, as many times as you like. **Reset zoom**, or any range button, zooms back out. Older history shows at the finest detail still kept: raw samples for 3 days, then 5-minute and then hourly averages.
 - **Android phones** (optional): a phone running the agent in Termux reports what Android lets it read, plus its **GPS track** on a map with a time range and GPX/CSV downloads, **battery** (charge, charging state, temperature) and **cellular signal**, each with its own history chart. See [Android / Termux hosts](#android--termux-hosts)
 - **Graph or pie**: every chart card on a host's page has a **Graph | Pie** switch (remembered in your browser). A pie shows the same data over the same range, as the average (storage: the latest sample). Statistics that are parts of a total, like disk read vs write, network received vs sent, and processes vs threads, are a pie of each one's share. Statistics that are a percent of something, like CPU, memory, swap, each disk's space, load per core and temperature, are one ring per series, filled to that percent. Hover a slice or ring for its value.
+- **Abnormalities**: each host's page has a card listing what's wrong or odd: journal errors that keep repeating, failed systemd units, network links that dropped, and a low battery. A host with something unmuted and current gets a ⚠ badge on the overview. See [Abnormalities](#abnormalities)
 
 History is kept forever, and the charts go from the last hour out to a full year. Full-detail samples are kept for 3 days, 5-minute averages for 90 days, and hourly averages after that, so each year of history is only a few MB per host. To free up space, click **Prune** in the top bar. It deletes history older than 1 month, 3 months, 6 months, 1 year, 2 years or 3 years, for all hosts or just one, and shows how much will go before you confirm.
 
@@ -251,6 +252,17 @@ host's token.
 
 **Battery cost.** GPS every 5 seconds with a wake lock is heavy: expect a phone that is charging, or a
 few hours on a J3's battery. `--gps-interval 30` or `--no-gps` cuts it down.
+
+### Abnormalities
+
+The **Abnormalities** card on a host's page lists things that are wrong or odd. The agent reports facts and the server decides what counts:
+
+- **Journal errors** (Linux with systemd): errors (priority `err` and worse) are grouped by unit and message, with numbers, addresses and ids blanked so repeats group together (`connect to 10.0.0.5 failed` and `connect to 10.0.0.9 failed` are one thing). Seen 3 or more times it is a *repeated* error and counts towards the badge; a one-off is listed but doesn't. An error counts as current for an hour after it was last seen, and is forgotten after 30 days. Reading the journal needs the agent to be in the `systemd-journal` group, which the installer now sets up; on a host installed earlier the card says so, and rerunning the installer fixes it. SSH-mode hosts don't report journal errors.
+- **Failed units**: anything `systemctl` lists as failed, until it isn't.
+- **Network**: a physical port whose link went down, or dropped and came back between two reports (from the kernel's `carrier_changes` counter). A port that has always been down, like a spare one with no cable, is not abnormal.
+- **Battery**: below 20% (critical below 10%) *and* discharging. Phones count too. A machine with no battery reports none, and one that is charging, full or "not charging" is never flagged.
+
+**Muting.** The card has a mute button per kind for that host: use it for a server that is a laptop with a dead or removed battery, or a port you know flaps. Muted items are still recorded and listed (dimmed), so nothing is lost; they just stop counting towards the badge. Resolved items stay in the list (**Show resolved**) for 30 days.
 
 ### Temperatures
 

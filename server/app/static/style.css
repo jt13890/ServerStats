@@ -571,3 +571,23 @@ td .meter { grid-template-columns: 1fr 52px; }
   stroke-width: 3; stroke-linejoin: round; }
 .map-scale-casing { stroke: var(--surface); stroke-width: 4; stroke-opacity: .85; fill: none;
   stroke-linecap: round; }
+
+/* Abnormalities card */
+.abn-card { margin-bottom: 16px; }
+.abn-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.abn-row { display: flex; gap: 10px; align-items: flex-start; padding: 8px 10px; border-radius: 8px; background: var(--warning-bg); }
+.abn-row[data-severity="critical"], .abn-row[data-severity="error"] { background: var(--critical-bg); }
+.abn-row[data-severity="info"] { background: transparent; border: 1px solid currentColor; border-color: var(--muted); }
+.abn-row.is-muted, .abn-row.is-resolved { opacity: .6; }
+.abn-badge { flex: none; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; padding: 2px 6px; border-radius: 4px; background: var(--warning); color: #1a1a1a; }
+.abn-row[data-severity="critical"] .abn-badge, .abn-row[data-severity="error"] .abn-badge { background: var(--critical); color: #fff; }
+.abn-row.is-resolved .abn-badge, .abn-row[data-severity="info"] .abn-badge { background: var(--muted); color: #fff; }
+.abn-body { min-width: 0; }
+.abn-title { font-weight: 600; overflow-wrap: anywhere; }
+.abn-detail { font-size: 13px; overflow-wrap: anywhere; }
+.abn-meta { font-size: 12px; margin-top: 2px; }
+.abn-mutes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.abn-mute-buttons { display: flex; flex-wrap: wrap; gap: 4px; }
+.abn-mute-buttons .btn[aria-pressed="true"] { border-color: var(--muted); }
+.abn-resolved { font-size: 13px; display: inline-flex; gap: 6px; align-items: center; }
+.abn-flag { margin-left: 6px; font-size: 12px; font-weight: 600; color: var(--warning-ink); background: var(--warning-bg); padding: 1px 6px; border-radius: 10px; }

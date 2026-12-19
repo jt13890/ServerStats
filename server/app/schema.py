@@ -301,6 +301,52 @@ def _wifi(v):
     }
 
 
+MAX_ABN_NET = 32
+MAX_ABN_BATTERIES = 8
+MAX_ABN_UNITS = 40
+MAX_ABN_GROUPS = 40
+
+
+def _abn_group(g):
+    if not isinstance(g, dict):
+        return None
+    unit, sig = _str(g.get("unit"), 128), _str(g.get("sig"), 160)
+    count = _counter(g.get("count"))
+    if not unit or not sig or not count:
+        return None
+    return {"unit": unit, "sig": sig, "msg": _str(g.get("msg"), 300) or sig, "count": min(count, 1_000_000),
+            "first": _bounded(g.get("first"), 0, 4e9), "last": _bounded(g.get("last"), 0, 4e9),
+            "prio": int(_bounded(g.get("prio"), 0, 7) or 3)}
+
+
+def _abnormal(v):
+    """What the agent noticed about network links, batteries, failed units and journal errors.
+
+    Each part is None when the agent couldn't look at it (no systemd, no battery
+    directory), which is not the same as an empty list ("looked, found nothing").
+    """
+    if not isinstance(v, dict):
+        return None
+    net = batteries = units = journal = None
+    if isinstance(v.get("net"), list):
+        net = [{"iface": _str(x.get("iface"), 32), "state": _str(x.get("state"), 16).lower(),
+                "changes": _counter(x.get("changes"))}
+               for x in v["net"][:MAX_ABN_NET] if isinstance(x, dict) and x.get("iface")]
+    if isinstance(v.get("batteries"), list):
+        batteries = [{"name": _str(x.get("name"), 32), "percent": _bounded(x.get("percent"), 0, 100),
+                      "status": _str(x.get("status"), 32)}
+                     for x in v["batteries"][:MAX_ABN_BATTERIES]
+                     if isinstance(x, dict) and x.get("name") and _bounded(x.get("percent"), 0, 100) is not None]
+    if isinstance(v.get("failed_units"), list):
+        units = [{"unit": _str(x.get("unit"), 128), "desc": _str(x.get("desc"), 200)}
+                 for x in v["failed_units"][:MAX_ABN_UNITS] if isinstance(x, dict) and x.get("unit")]
+    j = v.get("journal")
+    if isinstance(j, dict):
+        journal = {"available": j.get("available") is True,
+                   "groups": [g for g in map(_abn_group, _list(j.get("groups"))[:MAX_ABN_GROUPS]) if g]}
+    return {"net": net, "batteries": batteries, "failed_units": units, "journal": journal}
+
+
 def _android(v):
     """What the phone could and couldn't read, so the dashboard can say so instead of showing zeros."""
     if not isinstance(v, dict):
@@ -410,6 +456,7 @@ def normalize(d: dict, max_procs: int, issues: list | None = None) -> dict:
         # What the agent can do about Docker, so the dashboard can offer the toggle.
         "docker_ctl": _ctl(d.get("docker_ctl")),
         "temps": _temps(d.get("temps")),
+        "abnormal": _abnormal(d.get("abnormal")),
         "cpu_clock": _cores(d.get("cpu_clock")),
         "location": _location(d.get("location"), issues),
         "battery": _battery(d.get("battery"), issues),

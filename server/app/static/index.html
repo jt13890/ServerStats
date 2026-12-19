@@ -85,6 +85,20 @@
 
       <div id="d-tiles" class="tiles"></div>
 
+      <div class="card abn-card" id="abn-card">
+        <div class="proc-head">
+          <h2>Abnormalities <span id="abn-count" class="muted"></span></h2>
+          <span class="spacer"></span>
+          <label class="muted abn-resolved"><input type="checkbox" id="abn-resolved"> Show resolved</label>
+        </div>
+        <div id="abn-list" class="abn-list" aria-live="polite"></div>
+        <div class="abn-mutes">
+          <span class="muted">Mute warnings for this host:</span>
+          <span id="abn-mutes" class="abn-mute-buttons"></span>
+        </div>
+        <p id="abn-error" class="muted" hidden></p>
+      </div>
+
       <div class="toolbar">
         <div class="seg" role="radiogroup" aria-label="History range" id="range">
           <button type="button" role="radio" data-hours="1" aria-label="1 hour">1h</button>

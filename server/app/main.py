@@ -21,9 +21,9 @@ from .notify import Notifier
 from .pingmon import Item, PingMonitor
 from .schema import normalize, normalize_scan
 from .ssh_poller import AGENT_SCRIPT, SSHPoller, load_or_create_key
-from .store import MAX_CLOCK_OFFSET, Store, clock_offset
+from .store import ABN_KINDS, MAX_CLOCK_OFFSET, Store, clock_offset
 
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 STATIC = Path(__file__).parent / "static"
 INSTALL_SH = AGENT_SCRIPT.parent / "install.sh"
 INSTALL_PS1 = AGENT_SCRIPT.parent / "install.ps1"
@@ -250,7 +250,8 @@ def _ping_target(host: cfg.Host, st) -> tuple[str | None, bool]:
     return (name, False) if isinstance(name, str) and name else (None, False)
 
 
-def _summary(request: Request, host: cfg.Host, with_processes: bool = False, phone: dict | None = None) -> dict:
+def _summary(request: Request, host: cfg.Host, with_processes: bool = False, phone: dict | None = None,
+             attention: int | None = None) -> dict:
     conf = request.app.state.conf
     st = request.app.state.store.state(host.name)
     now = time.time()
@@ -258,7 +259,10 @@ def _summary(request: Request, host: cfg.Host, with_processes: bool = False, pho
     # Per-process and per-container data is only sent for the host detail view.
     # The GPS fixes in the report go the same way: the map reads them from
     # /track, where the whole stored track is, not just the last few seconds'.
-    out = {k: v for k, v in data.items() if k not in ("processes", "docker", "location")}
+    # The abnormalities section is raw material: the card reads what the server made of it.
+    out = {k: v for k, v in data.items() if k not in ("processes", "docker", "location", "abnormal")}
+    out["abnormal_attention"] = (attention if attention is not None
+                                 else request.app.state.store.abnormalities(host.name, now)["attention"])
     loc = data.get("location") or {}
     if data.get("platform") == "android":
         out["location"] = {k: loc.get(k) for k in ("error", "throttled", "dropped")}
@@ -322,7 +326,9 @@ async def meta(request: Request):
 async def list_hosts(request: Request):
     # One query for every phone, rather than three per host in the loop.
     phones = request.app.state.store.phone_summary()
-    return [_summary(request, h, phone=phones.get(h.name, {})) for h in all_hosts(request.app)]
+    attention = request.app.state.store.abnormal_attention()
+    return [_summary(request, h, phone=phones.get(h.name, {}), attention=attention.get(h.name, 0))
+            for h in all_hosts(request.app)]
 
 
 @app.get("/api/hosts/{name}")
@@ -541,6 +547,35 @@ async def set_docker(request: Request, name: str):
         raise HTTPException(400, 'expected {"enabled": true|false}')
     request.app.state.store.set_docker_pref(host.name, enabled)
     return {"ok": True, "enabled": enabled}
+
+
+@app.get("/api/hosts/{name}/abnormalities")
+async def get_abnormalities(request: Request, name: str):
+    """What's wrong or odd on a host: repeated journal errors, failed units, link drops, low battery."""
+    host = _host_or_404(request, name)
+    out = request.app.state.store.abnormalities(host.name)
+    out["kinds"] = list(ABN_KINDS)
+    return out
+
+
+@app.post("/api/hosts/{name}/abnormal-mute")
+async def set_abnormal_mute(request: Request, name: str):
+    """Mute (or unmute) one kind of abnormality for a host, e.g. battery on a laptop with no battery.
+
+    Muted things are still recorded and listed, so nothing is lost; they just stop
+    counting towards the host's warning badge.
+    """
+    _require_action_header(request)
+    host = _host_or_404(request, name)
+    try:
+        body = await request.json()
+        kind, muted = body["kind"], body["muted"]
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(400, 'expected {"kind": "battery", "muted": true|false}')
+    if kind not in ABN_KINDS or not isinstance(muted, bool):
+        raise HTTPException(400, f'kind must be one of {", ".join(ABN_KINDS)}, and muted true or false')
+    request.app.state.store.set_abnormal_mute(host.name, kind, muted)
+    return {"ok": True, "kind": kind, "muted": muted}
 
 
 @app.post("/api/hosts/{name}/gpu")

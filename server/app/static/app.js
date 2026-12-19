@@ -442,6 +442,17 @@ function updateCard(card, host, trend = {}) {
   card.classList.toggle('is-offline', host.status !== 'online');
   $('.host-name', card).textContent = host.name;
   setStatus($('.status', card), host.status);
+  // Something abnormal and not muted: a small warning badge beside the name.
+  let warn = $('.abn-flag', card);
+  if (host.abnormal_attention && !warn) {
+    warn = h('span', { class: 'abn-flag' });
+    $('.host-name', card).after(warn);
+  }
+  if (warn) {
+    warn.hidden = !host.abnormal_attention;
+    warn.textContent = `⚠ ${host.abnormal_attention || ''}`;
+    warn.title = `${host.abnormal_attention} abnormal thing${host.abnormal_attention === 1 ? '' : 's'}; open the host to see them`;
+  }
   $('.host-sub', card).textContent = subline(host);
 
   const meters = [];
@@ -574,6 +585,7 @@ function renderDetail(name) {
       throw e;
     }
     state.skew = host.server_time - before;
+    loadAbn();
     // Only now do we know whether this is a phone, and the track and the
     // battery/signal history are fetched only for phones: kick them once.
     if (first) {
@@ -1173,6 +1185,65 @@ function renderDetail(name) {
       btn.disabled = false;
     }
   });
+
+  // -- abnormalities: repeated journal errors, failed units, link drops, low battery ------
+  // Each kind can be muted for this host (a laptop with no battery, say). Muted items
+  // stay listed, dimmed, but stop counting towards the warning badge.
+  const ABN_LABEL = { journal: 'journal errors', units: 'failed units', network: 'network', battery: 'battery' };
+  const ABN_RANK = { critical: 0, error: 1, warning: 2, info: 3 };
+  let abn = null;
+  async function loadAbn() {
+    try {
+      abn = await api(`/api/hosts/${enc}/abnormalities`);
+    } catch { return; } // the rest of the page doesn't depend on it
+    drawAbn();
+  }
+  function drawAbn() {
+    if (!abn) return;
+    const showResolved = $('#abn-resolved').checked;
+    const now = serverNow();
+    const rows = abn.items
+      .filter((i) => i.active || showResolved)
+      .sort((a, b) => (b.active - a.active) || (ABN_RANK[a.severity] - ABN_RANK[b.severity]) || (b.last_seen - a.last_seen));
+    $('#abn-count').textContent = abn.attention
+      ? `${abn.attention} need${abn.attention === 1 ? 's' : ''} attention` : 'nothing needs attention';
+    $('#abn-list').replaceChildren(...(rows.length ? rows.map((i) => h('div', {
+      class: 'abn-row' + (i.muted ? ' is-muted' : '') + (i.active ? '' : ' is-resolved'),
+      'data-severity': i.severity,
+    },
+    h('span', { class: 'abn-badge', text: i.active ? i.severity : 'resolved' }),
+    h('div', { class: 'abn-body' },
+      h('div', { class: 'abn-title', text: i.title }),
+      i.detail ? h('div', { class: 'abn-detail', text: i.detail }) : null,
+      h('div', { class: 'abn-meta muted', text: [
+        ABN_LABEL[i.kind],
+        i.count > 1 ? `${fmtNum(i.count)} times` : null,
+        i.count > 1 ? `first ${fmtAgo(now - i.first_seen)}` : null,
+        `last ${fmtAgo(now - i.last_seen)}`,
+        i.muted ? 'muted' : null,
+      ].filter(Boolean).join(' · ') })))) : [h('p', { class: 'muted', text: 'Nothing abnormal.' })]));
+    $('#abn-mutes').replaceChildren(...abn.kinds.map((k) => {
+      const muted = abn.muted.includes(k);
+      return h('button', {
+        class: 'btn btn-quiet', type: 'button', 'aria-pressed': String(muted),
+        text: `${muted ? 'Unmute' : 'Mute'} ${ABN_LABEL[k]}`,
+        onclick: async (e) => {
+          e.currentTarget.disabled = true;
+          const err = $('#abn-error');
+          try {
+            await apiPost(`/api/hosts/${enc}/abnormal-mute`, { kind: k, muted: !muted });
+            err.hidden = true;
+            await loadAbn();
+          } catch (ex) {
+            err.hidden = false;
+            err.textContent = `Couldn't change that setting: ${ex.message}`;
+            e.currentTarget.disabled = false;
+          }
+        },
+      });
+    }));
+  }
+  $('#abn-resolved').addEventListener('change', drawAbn);
 
   function drawProcs() {
     const q = proc.filter.trim().toLowerCase();
