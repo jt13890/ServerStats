@@ -263,7 +263,9 @@ The **Abnormalities** card on a host's page lists things that are wrong or odd. 
 - **Network**: a physical port whose link went down, or dropped and came back between two reports (from the kernel's `carrier_changes` counter). A port that has always been down, like a spare one with no cable, is not abnormal.
 - **Battery**: below 20% (critical below 10%) *and* discharging. Phones count too. A machine with no battery reports none, and one that is charging, full or "not charging" is never flagged.
 
-**Muting.** The card has a mute button per kind for that host: use it for a server that is a laptop with a dead or removed battery, or a port you know flaps. Muted items are still recorded and listed (dimmed), so nothing is lost; they just stop counting towards the badge. Resolved items stay in the list (**Show resolved**) for 30 days.
+**Muting.** The card has a mute button per kind for that host: use it for a server that is a laptop with a dead or removed battery, or a port you know flaps. Muted items are still recorded and listed (dimmed), so nothing is lost; they just stop counting towards the badge. Resolved items stay in the list for 30 days.
+
+**Dismissing.** Each current warning has a **Dismiss** button (and there is **Dismiss all**). That hides it for 24 hours and takes it out of the badge count; after that it counts again if it is still happening. It is temporary and per warning, unlike muting, which is permanent and covers a whole kind. Tick **Show resolved and dismissed** to see dismissed warnings and **Restore** one early.
 
 ### Temperatures
 

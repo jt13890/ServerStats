@@ -109,7 +109,8 @@
         <div class="proc-head">
           <h2>Abnormalities <span id="abn-count" class="muted"></span></h2>
           <span class="spacer"></span>
-          <label class="muted abn-resolved"><input type="checkbox" id="abn-resolved"> Show resolved</label>
+          <button id="abn-dismiss-all" class="btn" type="button" hidden title="Hide every current warning for 24 hours">Dismiss all</button>
+          <label class="muted abn-resolved"><input type="checkbox" id="abn-resolved"> Show resolved and dismissed</label>
         </div>
         <div id="abn-list" class="abn-list" aria-live="polite"></div>
         <div class="abn-mutes">

@@ -1266,15 +1266,17 @@ function renderDetail(name) {
     const showResolved = $('#abn-resolved').checked;
     const now = serverNow();
     const rows = abn.items
-      .filter((i) => i.active || showResolved)
+      .filter((i) => (i.active && !i.dismissed_until) || showResolved)
       .sort((a, b) => (b.active - a.active) || (ABN_RANK[a.severity] - ABN_RANK[b.severity]) || (b.last_seen - a.last_seen));
+    const dismissable = abn.items.filter((i) => i.active && !i.dismissed_until && !i.muted && i.severity !== 'info');
+    $('#abn-dismiss-all').hidden = dismissable.length < 2;
     $('#abn-count').textContent = abn.attention
       ? `${abn.attention} need${abn.attention === 1 ? 's' : ''} attention` : 'nothing needs attention';
     $('#abn-list').replaceChildren(...(rows.length ? rows.map((i) => h('div', {
-      class: 'abn-row' + (i.muted ? ' is-muted' : '') + (i.active ? '' : ' is-resolved'),
+      class: 'abn-row' + (i.muted || i.dismissed_until ? ' is-muted' : '') + (i.active ? '' : ' is-resolved'),
       'data-severity': i.severity,
     },
-    h('span', { class: 'abn-badge', text: i.active ? i.severity : 'resolved' }),
+    h('span', { class: 'abn-badge', text: !i.active ? 'resolved' : i.dismissed_until ? 'dismissed' : i.severity }),
     h('div', { class: 'abn-body' },
       h('div', { class: 'abn-title', text: i.title }),
       i.detail ? h('div', { class: 'abn-detail', text: i.detail }) : null,
@@ -1284,7 +1286,14 @@ function renderDetail(name) {
         i.count > 1 ? `first ${fmtAgo(now - i.first_seen)}` : null,
         `last ${fmtAgo(now - i.last_seen)}`,
         i.muted ? 'muted' : null,
-      ].filter(Boolean).join(' · ') })))) : [h('p', { class: 'muted', text: 'Nothing abnormal.' })]));
+        i.dismissed_until ? `dismissed until ${fmtClock(i.dismissed_until, i.dismissed_until - now > 43200)}` : null,
+      ].filter(Boolean).join(' · ') })),
+    i.dismissed_until
+      ? h('button', { class: 'btn abn-act', type: 'button', text: 'Restore', onclick: (e) => abnAct(e, { kind: i.kind, key: i.key, restore: true }) })
+      : i.active && i.severity !== 'info'
+        ? h('button', { class: 'btn abn-act', type: 'button', text: 'Dismiss', title: 'Hide for 24 hours; it comes back if it is still happening',
+            onclick: (e) => abnAct(e, { kind: i.kind, key: i.key }) })
+        : null)) : [h('p', { class: 'muted', text: 'Nothing abnormal.' })]));
     $('#abn-mutes').replaceChildren(...abn.kinds.map((k) => {
       const muted = abn.muted.includes(k);
       return h('button', {
@@ -1306,6 +1315,21 @@ function renderDetail(name) {
       });
     }));
   }
+  async function abnAct(e, body) {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    const err = $('#abn-error');
+    try {
+      await apiPost(`/api/hosts/${enc}/abnormal-dismiss`, body);
+      err.hidden = true;
+      await loadAbn();
+    } catch (ex) {
+      err.hidden = false;
+      err.textContent = `Couldn't do that: ${ex.message}`;
+      btn.disabled = false;
+    }
+  }
+  $('#abn-dismiss-all').addEventListener('click', (e) => abnAct(e, { all: true }));
   $('#abn-resolved').addEventListener('change', drawAbn);
 
   function drawProcs() {

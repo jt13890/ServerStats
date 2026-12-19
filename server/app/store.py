@@ -97,6 +97,7 @@ ABN_JOURNAL_WINDOW = 3600     # a journal error counts as current for this long 
 ABN_JOURNAL_REPEATS = 3       # seen this many times, it's a repeated error rather than a one-off
 ABN_BATTERY_LOW = 20          # percent, while discharging
 ABN_BATTERY_CRITICAL = 10
+ABN_DISMISS_HOURS = 24        # how long "Dismiss" hides a warning before it comes back if it is still happening
 ABN_KEEP_DAYS = 30            # resolved items and old journal errors are forgotten after this
 ABN_ACCESS_KEY = "!access"    # the journal row that says the agent can't read the journal
 
@@ -330,6 +331,7 @@ class Store:
                 host TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, severity TEXT NOT NULL,
                 title TEXT NOT NULL, detail TEXT, count INTEGER NOT NULL DEFAULT 1,
                 first_seen REAL NOT NULL, last_seen REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+                dismissed_until REAL,
                 PRIMARY KEY (host, kind, key)
             );
             CREATE TABLE IF NOT EXISTS abnormal_mutes (
@@ -347,6 +349,8 @@ class Store:
         for col in ("gpu", "graph"):
             if col not in pref_cols:
                 self._db.execute(f"ALTER TABLE host_prefs ADD COLUMN {col} INTEGER")
+        if "dismissed_until" not in {row[1] for row in self._db.execute("PRAGMA table_info(abnormalities)")}:
+            self._db.execute("ALTER TABLE abnormalities ADD COLUMN dismissed_until REAL")
         self._db.commit()
 
         self.states: dict[str, HostState] = {}
@@ -588,18 +592,20 @@ class Store:
 
         `active` is whether it's the case now. `repeated` marks journal errors seen
         often enough to matter; a one-off error is listed but doesn't raise the badge.
-        `attention` is how many active, unmuted, notable items there are: the number
-        the dashboard shows next to the host.
+        `attention` is how many active, unmuted, undismissed, notable items there are: the
+        number the dashboard shows next to the host. A dismissed item is hidden for a while
+        (`dismissed_until`), not forgotten: when that passes it counts again if it is still happening.
         """
         now = time.time() if now is None else now
         with self._lock:
             rows = self._db.execute(
-                "SELECT kind, key, severity, title, detail, count, first_seen, last_seen, active "
+                "SELECT kind, key, severity, title, detail, count, first_seen, last_seen, active, dismissed_until "
                 "FROM abnormalities WHERE host = ? ORDER BY last_seen DESC", (host,)).fetchall()
             muted = {r[0] for r in self._db.execute("SELECT kind FROM abnormal_mutes WHERE host = ?", (host,))}
         items, attention = [], 0
-        for kind, key, severity, title, detail, count, first, last, active in rows:
+        for kind, key, severity, title, detail, count, first, last, active, dismissed_until in rows:
             is_access = kind == "journal" and key == ABN_ACCESS_KEY
+            dismissed = bool(dismissed_until) and dismissed_until > now   # snoozed; comes back by itself
             current = bool(active) and (kind != "journal" or is_access or now - last < ABN_JOURNAL_WINDOW)
             repeated = kind == "journal" and not is_access and count >= ABN_JOURNAL_REPEATS
             notable = kind != "journal" or is_access or repeated
@@ -607,8 +613,9 @@ class Store:
                 severity = "info"
             items.append({"kind": kind, "key": key, "severity": severity, "title": title, "detail": detail,
                           "count": count, "first_seen": first, "last_seen": last, "active": current,
-                          "repeated": repeated, "muted": kind in muted})
-            if current and notable and kind not in muted and severity != "info":
+                          "repeated": repeated, "muted": kind in muted,
+                          "dismissed_until": dismissed_until if dismissed else None})
+            if current and notable and kind not in muted and not dismissed and severity != "info":
                 attention += 1
         return {"items": items, "muted": sorted(muted), "attention": attention}
 
@@ -618,6 +625,28 @@ class Store:
         with self._lock:
             hosts = [r[0] for r in self._db.execute("SELECT DISTINCT host FROM abnormalities")]
         return {h: n for h in hosts if (n := self.abnormalities(h, now)["attention"])}
+
+    def dismiss_abnormal(self, host: str, kind: str | None, key: str | None, restore: bool = False,
+                         now: float | None = None) -> int:
+        """Hide a warning for ABN_DISMISS_HOURS (or bring it back early, with restore).
+
+        With no kind and key, every warning that is current right now is dismissed (or, with
+        restore, every dismissed one comes back). Returns how many rows changed.
+        """
+        now = time.time() if now is None else now
+        until = None if restore else now + ABN_DISMISS_HOURS * 3600
+        with self._lock, self._db:
+            if kind is None:
+                if restore:
+                    cur = self._db.execute("UPDATE abnormalities SET dismissed_until = NULL "
+                                           "WHERE host = ? AND dismissed_until IS NOT NULL", (host,))
+                else:
+                    cur = self._db.execute("UPDATE abnormalities SET dismissed_until = ? WHERE host = ? AND active = 1 "
+                                           "AND (dismissed_until IS NULL OR dismissed_until < ?)", (until, host, now))
+            else:
+                cur = self._db.execute("UPDATE abnormalities SET dismissed_until = ? WHERE host = ? AND kind = ? AND key = ?",
+                                       (until, host, kind, key))
+            return cur.rowcount
 
     def set_abnormal_mute(self, host: str, kind: str, muted: bool) -> None:
         """Mute or unmute a kind of abnormality for one host. Muted ones are still recorded."""

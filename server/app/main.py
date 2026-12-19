@@ -609,6 +609,32 @@ async def set_abnormal_mute(request: Request, name: str):
     return {"ok": True, "kind": kind, "muted": muted}
 
 
+@app.post("/api/hosts/{name}/abnormal-dismiss")
+async def dismiss_abnormal(request: Request, name: str):
+    """Hide a warning for 24 hours (it comes back if it is still happening), or restore it early.
+
+    Body: {"kind": "units", "key": "backup.service"} for one warning, or {"all": true} for every
+    current one. Add "restore": true to bring them back. Unlike muting a kind, this is temporary
+    and per warning.
+    """
+    _require_action_header(request)
+    host = _host_or_404(request, name)
+    try:
+        body = await request.json()
+        restore = body.get("restore", False)
+        everything = body.get("all", False)
+        kind, key = (None, None) if everything else (body["kind"], body["key"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(400, 'expected {"kind": "units", "key": "x.service"} or {"all": true}')
+    if not isinstance(restore, bool) or not isinstance(everything, bool) or (
+            not everything and (kind not in ABN_KINDS or not isinstance(key, str))):
+        raise HTTPException(400, 'kind must be one of %s with a key, or all: true' % ", ".join(ABN_KINDS))
+    changed = request.app.state.store.dismiss_abnormal(host.name, kind, key, restore)
+    if not everything and not changed:
+        raise HTTPException(404, "no such warning")
+    return {"ok": True, "changed": changed, "restored": restore}
+
+
 @app.post("/api/hosts/{name}/gpu")
 async def set_gpu(request: Request, name: str):
     """Turn GPU stats on or off for a Windows agent host; applied on its next report."""

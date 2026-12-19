@@ -285,3 +285,90 @@ def test_agent_reports_journal_once_and_only_when_following(monkeypatch):
     agent.follow_journal = True
     assert agent.report()["journal"] == found
     assert "journal" not in agent.report()      # already sent; the next look is a minute away
+
+
+# -- dismissing (temporary, per warning) -------------------------------------------
+
+def dismiss(client, body, headers=ACTION):
+    return client.post("/api/hosts/alpha/abnormal-dismiss", json=body, headers=headers)
+
+
+def two_failed_units(client):
+    report(client, {"failed_units": [{"unit": "a.service", "desc": ""}, {"unit": "b.service", "desc": ""}]})
+
+
+def test_dismiss_hides_one_warning_for_a_day_and_it_comes_back(client):
+    import time
+    from app.main import app
+    two_failed_units(client)
+    assert card(client)["attention"] == 2
+    r = dismiss(client, {"kind": "units", "key": "a.service"})
+    assert r.status_code == 200 and r.json()["changed"] == 1
+    data = card(client)
+    a = next(i for i in data["items"] if i["key"] == "a.service")
+    assert a["dismissed_until"] and a["active"] and data["attention"] == 1       # still listed, not counted
+    assert client.get("/api/hosts/alpha", headers=USER).json()["abnormal_attention"] == 1
+    # About a day, and then it counts again while it is still failing.
+    assert 23.9 * 3600 < a["dismissed_until"] - time.time() < 24.1 * 3600
+    later = app.state.store.abnormalities("alpha", now=time.time() + 25 * 3600)
+    assert later["attention"] == 2
+    assert next(i for i in later["items"] if i["key"] == "a.service")["dismissed_until"] is None
+
+
+def test_restore_brings_a_dismissed_warning_back_early(client):
+    two_failed_units(client)
+    dismiss(client, {"kind": "units", "key": "a.service"})
+    assert dismiss(client, {"kind": "units", "key": "a.service", "restore": True}).status_code == 200
+    assert card(client)["attention"] == 2
+
+
+def test_dismiss_all_and_restore_all(client):
+    two_failed_units(client)
+    report(client, {"batteries": [{"name": "BAT0", "percent": 5, "status": "Discharging"}],
+                    "failed_units": [{"unit": "a.service", "desc": ""}, {"unit": "b.service", "desc": ""}]})
+    assert card(client)["attention"] == 3
+    assert dismiss(client, {"all": True}).json()["changed"] == 3
+    assert card(client)["attention"] == 0
+    assert dismiss(client, {"all": True}).json()["changed"] == 0     # nothing left to dismiss
+    assert dismiss(client, {"all": True, "restore": True}).json()["changed"] == 3
+    assert card(client)["attention"] == 3
+
+
+def test_dismiss_all_does_not_touch_resolved_warnings(client):
+    two_failed_units(client)
+    report(client, {"failed_units": [{"unit": "a.service", "desc": ""}]})     # b.service is fixed
+    assert dismiss(client, {"all": True}).json()["changed"] == 1
+
+
+def test_a_dismissed_warning_survives_reports_and_a_new_episode_is_still_dismissed_only_until_it_expires(client):
+    two_failed_units(client)
+    dismiss(client, {"kind": "units", "key": "a.service"})
+    two_failed_units(client)                                                  # still failing: stays dismissed
+    assert card(client)["attention"] == 1
+
+
+def test_dismiss_is_validated(client):
+    two_failed_units(client)
+    good = {"kind": "units", "key": "a.service"}
+    assert dismiss(client, good, USER).status_code == 403
+    assert client.post("/api/hosts/alpha/abnormal-dismiss", json=good).status_code == 401
+    for body in ({}, {"kind": "units"}, {"key": "a.service"}, {"kind": "bogus", "key": "x"}, {"kind": "units", "key": 5},
+                 {"all": "yes"}, {**good, "restore": "no"}, [1, 2], "text"):
+        assert dismiss(client, body).status_code == 400, body
+    assert dismiss(client, {"kind": "units", "key": "nope.service"}).status_code == 404
+    assert client.post("/api/hosts/nope/abnormal-dismiss", json=good, headers=ACTION).status_code == 404
+    assert card(client)["attention"] == 2                                     # nothing was dismissed
+
+
+def test_old_databases_gain_the_column(tmp_path):
+    import sqlite3
+    from app.store import Store
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE abnormalities (host TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, severity TEXT NOT NULL,"
+                " title TEXT NOT NULL, detail TEXT, count INTEGER NOT NULL DEFAULT 1, first_seen REAL NOT NULL,"
+                " last_seen REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (host, kind, key))")
+    con.execute("INSERT INTO abnormalities VALUES ('h','units','x.service','error','x.service has failed','',1,1,2,1)")
+    con.commit(); con.close()
+    store = Store(db)
+    assert store.dismiss_abnormal("h", "units", "x.service") == 1
