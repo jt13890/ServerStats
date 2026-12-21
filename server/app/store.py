@@ -93,6 +93,7 @@ MAX_CLOCK_OFFSET = 86400
 # Abnormalities (see Store._record_abnormal). Each kind can be muted per host: muted
 # ones are still recorded and listed, but don't count towards the host's warning badge.
 ABN_KINDS = ("journal", "units", "network", "battery")
+ABN_SEVERITIES = ("info", "warning", "error", "critical")   # least to most serious
 ABN_JOURNAL_WINDOW = 3600     # a journal error counts as current for this long after it was last seen
 ABN_JOURNAL_REPEATS = 3       # seen this many times, it's a repeated error rather than a one-off
 ABN_BATTERY_LOW = 20          # percent, while discharging
@@ -611,11 +612,12 @@ class Store:
             notable = kind != "journal" or is_access or repeated
             if kind == "journal" and not is_access and not repeated:
                 severity = "info"
+            counts = bool(current and notable and kind not in muted and not dismissed and severity != "info")
             items.append({"kind": kind, "key": key, "severity": severity, "title": title, "detail": detail,
                           "count": count, "first_seen": first, "last_seen": last, "active": current,
                           "repeated": repeated, "muted": kind in muted,
-                          "dismissed_until": dismissed_until if dismissed else None})
-            if current and notable and kind not in muted and not dismissed and severity != "info":
+                          "dismissed_until": dismissed_until if dismissed else None, "attention": counts})
+            if counts:
                 attention += 1
         return {"items": items, "muted": sorted(muted), "attention": attention}
 
@@ -625,6 +627,17 @@ class Store:
         with self._lock:
             hosts = [r[0] for r in self._db.execute("SELECT DISTINCT host FROM abnormalities")]
         return {h: n for h in hosts if (n := self.abnormalities(h, now)["attention"])}
+
+    def all_abnormalities(self, hosts: list[str], now: float | None = None) -> list[dict]:
+        """Every abnormality on these hosts, each item tagged with its host (see abnormalities())."""
+        now = time.time() if now is None else now
+        with self._lock:
+            have = {r[0] for r in self._db.execute("SELECT DISTINCT host FROM abnormalities")}
+        out = []
+        for h in hosts:
+            if h in have:
+                out += [{"host": h, **i} for i in self.abnormalities(h, now)["items"]]
+        return out
 
     def dismiss_abnormal(self, host: str, kind: str | None, key: str | None, restore: bool = False,
                          now: float | None = None) -> int:

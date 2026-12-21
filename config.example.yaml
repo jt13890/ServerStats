@@ -37,6 +37,11 @@ settings:
   # often serve {z}/{y}/{x}. Use a provider whose terms cover what you're doing.
   # map_satellite: https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}
   # map_satellite_attribution: "Imagery (c) Esri"
+  # Read-only API token for scripts and MCP servers that don't come through
+  # Authentik. It opens only GET /api/abnormalities (sent as
+  # "Authorization: Bearer <token>"). At least 32 characters: openssl rand -hex 32.
+  # Prefer SERVERSTATS_API_TOKEN in .env, which wins over this, to keep it out of this file.
+  # api_token: ""
 
 # Hosts that join with the join key don't need to be listed here.
 hosts:

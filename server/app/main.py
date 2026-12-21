@@ -21,9 +21,9 @@ from .notify import Notifier
 from .pingmon import Item, PingMonitor
 from .schema import normalize, normalize_scan
 from .ssh_poller import AGENT_SCRIPT, SSHPoller, load_or_create_key
-from .store import ABN_KINDS, MAX_CLOCK_OFFSET, Store, clock_offset
+from .store import ABN_KINDS, ABN_SEVERITIES, MAX_CLOCK_OFFSET, Store, clock_offset
 
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 STATIC = Path(__file__).parent / "static"
 INSTALL_SH = AGENT_SCRIPT.parent / "install.sh"
 INSTALL_PS1 = AGENT_SCRIPT.parent / "install.ps1"
@@ -102,6 +102,21 @@ PUBLIC_PATHS = frozenset({
     "/healthz",
 })
 
+# Read-only GET endpoints that also accept the API token (settings.api_token) as
+# "Authorization: Bearer <token>", for scripts and MCP servers that don't come
+# through Authentik. Exact matches only, and nothing here can change anything.
+READ_TOKEN_PATHS = frozenset({
+    "/api/abnormalities",
+})
+
+
+def _api_token_ok(request: Request, settings: cfg.Settings) -> bool:
+    if not settings.api_token or request.method not in ("GET", "HEAD") or request.url.path not in READ_TOKEN_PATHS:
+        return False
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    return scheme.lower() == "bearer" and hmac.compare_digest(token.strip().encode(), settings.api_token.encode())
+
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("serverstats")
 logging.getLogger("asyncssh").setLevel(logging.WARNING)
@@ -178,6 +193,7 @@ async def auth_and_headers(request: Request, call_next):
         settings.require_auth_header
         and path not in PUBLIC_PATHS
         and not request.headers.get(settings.auth_header)
+        and not _api_token_ok(request, settings)
     ):
         return PlainTextResponse(
             f"Unauthorized: missing {settings.auth_header} header. Access ServerStats through your "
@@ -587,6 +603,55 @@ async def get_abnormalities(request: Request, name: str):
     out = request.app.state.store.abnormalities(host.name)
     out["kinds"] = list(ABN_KINDS)
     return out
+
+
+ABN_STATUSES = ("attention", "current", "all")
+
+
+@app.get("/api/abnormalities")
+async def list_abnormalities(request: Request, status: str = "attention", host: str | None = None,
+                             kind: str | None = None, min_severity: str | None = None,
+                             hours: float | None = None, limit: int = 200):
+    """Abnormalities across every host (or one), worst first. Also open to the read-only API token.
+
+    status: "attention" (default) is what the hosts' badges count: current, notable, not muted
+    and not dismissed. "current" adds muted, dismissed and one-off journal errors that are still
+    the case. "all" adds resolved items too (kept for 30 days).
+    """
+    if status not in ABN_STATUSES:
+        raise HTTPException(400, f"status must be one of {', '.join(ABN_STATUSES)}")
+    if kind is not None and kind not in ABN_KINDS:
+        raise HTTPException(400, f"kind must be one of {', '.join(ABN_KINDS)}")
+    if min_severity is not None and min_severity not in ABN_SEVERITIES:
+        raise HTTPException(400, f"min_severity must be one of {', '.join(ABN_SEVERITIES)}")
+    if hours is not None and not (math.isfinite(hours) and hours > 0):
+        raise HTTPException(400, "hours must be a positive number")
+    if not 1 <= limit <= 1000:
+        raise HTTPException(400, "limit must be between 1 and 1000")
+    known = [h.name for h in all_hosts(request.app)]
+    if host is not None:
+        if host not in known:
+            raise HTTPException(404, "unknown host")
+        known = [host]
+    now = time.time()
+    items = request.app.state.store.all_abnormalities(known, now)
+    rank = {s: i for i, s in enumerate(ABN_SEVERITIES)}
+    floor = rank[min_severity] if min_severity else 0
+    since = now - hours * 3600 if hours else None
+    picked = [i for i in items
+              if (status == "all" or i["active"])
+              and (status != "attention" or i["attention"])
+              and (kind is None or i["kind"] == kind)
+              and rank.get(i["severity"], 0) >= floor
+              and (since is None or i["last_seen"] >= since)]
+    picked.sort(key=lambda i: (not i["attention"], not i["active"], -rank.get(i["severity"], 0), -i["last_seen"]))
+    attention: dict[str, int] = {}
+    for i in items:
+        if i["attention"]:
+            attention[i["host"]] = attention.get(i["host"], 0) + 1
+    return {"generated": now, "status": status, "total": len(picked), "items": picked[:limit],
+            "attention": attention, "hosts_checked": len(known), "kinds": list(ABN_KINDS),
+            "severities": list(ABN_SEVERITIES)}
 
 
 @app.post("/api/hosts/{name}/abnormal-mute")

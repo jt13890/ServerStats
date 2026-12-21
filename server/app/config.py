@@ -140,6 +140,17 @@ def _tile_url(raw, setting: str = "map_tiles") -> str:
     return url[:300]
 
 
+def _api_token(raw) -> str:
+    """The read-only API token, or "" if unset or too short to be safe."""
+    token = str(raw or "").strip()
+    if token and len(token) < 32:
+        logging.getLogger("serverstats").warning(
+            "the read-only API token is shorter than 32 characters, so it is ignored "
+            "(make one with: openssl rand -hex 32)")
+        return ""
+    return token
+
+
 def tile_origin(url: str) -> str:
     """The scheme://host[:port] a tile URL loads from, for the img-src list."""
     if not url:
@@ -195,6 +206,10 @@ class Settings:
     # whichever provider you have the right to use. Same rules as map_tiles.
     map_satellite: str = ""
     map_satellite_attribution: str = ""
+    # A read-only API token for scripts and MCP servers (SERVERSTATS_API_TOKEN, or
+    # settings.api_token). It opens only the GET endpoints in main.READ_TOKEN_PATHS,
+    # never the rest of the UI API. Empty (the default) means no token is accepted.
+    api_token: str = ""
 
 
 @dataclass
@@ -293,6 +308,7 @@ def load(path: Path | None = None) -> Config:
         map_attribution=str(s.get("map_attribution", ""))[:200],
         map_satellite=_tile_url(s.get("map_satellite"), "map_satellite"),
         map_satellite_attribution=str(s.get("map_satellite_attribution", ""))[:200],
+        api_token=_api_token(os.environ.get("SERVERSTATS_API_TOKEN") or s.get("api_token")),
     )
     # .env can switch the SSO check off for a LAN test without editing this file.
     env_require = _env_bool("SERVERSTATS_REQUIRE_AUTH_HEADER")

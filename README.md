@@ -267,6 +267,19 @@ The **Abnormalities** card on a host's page lists things that are wrong or odd. 
 
 **Dismissing.** Each current warning has a **Dismiss** button (and there is **Dismiss all**). That hides it for 24 hours and takes it out of the badge count; after that it counts again if it is still happening. It is temporary and per warning, unlike muting, which is permanent and covers a whole kind. Tick **Show resolved and dismissed** to see dismissed warnings and **Restore** one early.
 
+**Across the fleet.** `GET /api/abnormalities` lists abnormalities on every host at once, worst first (anything that needs attention, then by severity, then newest). Each item carries its `host` and an `attention` flag. Query options:
+
+| Option | Default | |
+|---|---|---|
+| `status` | `attention` | `attention`: what the badges count (current, notable, not muted or dismissed). `current`: everything still the case, muted, dismissed and one-off journal errors included. `all`: resolved items too |
+| `host` | every host | one host by name (404 if unknown) |
+| `kind` | every kind | `journal`, `units`, `network` or `battery` |
+| `min_severity` | none | `info`, `warning`, `error` or `critical`, and anything worse |
+| `hours` | any time | only items last seen within this many hours |
+| `limit` | 200 | 1 to 1000; `total` says how many matched before the limit |
+
+The reply also has `attention` (host -> number of items needing attention). This endpoint is the one the [read-only API token](#read-only-api) opens, so an MCP server or a cron script can read it without going through Authentik.
+
 ### Temperatures
 
 Hosts report their temperature sensors, and the host page shows them as a **Temperatures** card, a **Temperature** tile (the hottest CPU sensor, else the hottest sensor), and a history chart of that same number. Temperatures are shown in °F (agents report and the server stores °C). A reading turns amber within 18 °F of the sensor's own high or critical limit, and red at it (sensors with no limit: 176 °F and 194 °F). Hosts with sensors also get a **Temp** row on their card in the overview, with a last-hour sparkline on a fixed 32–212 °F scale. Temperature isn't part of the load. Hosts with no sensors (most VMs and containers) simply don't show any of this.
@@ -472,6 +485,18 @@ server {
 
 For Caddy, Nginx Proxy Manager, and others, follow [Authentik's proxy provider docs](https://docs.goauthentik.io/docs/add-secure-apps/providers/proxy/). ServerStats needs nothing special beyond the unauthenticated paths above.
 
+## Read-only API
+
+Scripts and MCP servers that can't sign in through Authentik can read `GET /api/abnormalities` with a read-only token. Put one in `.env` next to `docker-compose.yml` and recreate the container:
+
+```sh
+echo "SERVERSTATS_API_TOKEN=$(openssl rand -hex 32)" >> .env && chmod 600 .env
+docker compose up -d
+curl -s -H "Authorization: Bearer <the token>" http://127.0.0.1:8080/api/abnormalities
+```
+
+The token opens only the GET endpoints listed in `READ_TOKEN_PATHS` in `server/app/main.py` (today just `/api/abnormalities`), never the rest of the UI API, and is compared in constant time. With no token set (the default) none is accepted. Tokens shorter than 32 characters are ignored with a warning in the log.
+
 ## Security notes
 
 **Where code can come from:**
@@ -499,6 +524,7 @@ See [`config.example.yaml`](config.example.yaml) for all options: offline thresh
 | `SERVERSTATS_CONFIG` | `/config/config.yaml` | config file path (generated if missing) |
 | `SERVERSTATS_REQUIRE_AUTH_HEADER` | unset | `false` turns the SSO header check off (LAN tests), overriding the config |
 | `SERVERSTATS_DATA` | `/data` | SQLite DB, SSH key, `known_hosts.json` |
+| `SERVERSTATS_API_TOKEN` | unset | the [read-only API](#read-only-api) token (overrides `settings.api_token`) |
 
 To keep `/data` in a host folder too, swap the volume for a bind mount such as `./data:/data`. The startup script makes it writable as well.
 
